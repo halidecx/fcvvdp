@@ -1,7 +1,7 @@
-From a2f55184e54c011db3fa452c259ed326d64fcd96 Mon Sep 17 00:00:00 2001
+From 43ed61c1c77acb295bda4e927156fac17ce9f95c Mon Sep 17 00:00:00 2001
 From: Gianni Rosato <giannirosato@proton.me>
 Date: Wed, 11 Mar 2026 19:05:46 -0400
-Subject: [PATCH] feat: fcvvdp support
+Subject: [PATCH 1/2] feat: fcvvdp support
 
 ---
  configure                |   4 +
@@ -13,26 +13,26 @@ Subject: [PATCH] feat: fcvvdp support
  create mode 100644 libavfilter/vf_fcvvdp.c
 
 diff --git a/configure b/configure
-index 732de59292..4a7d828107 100755
+index f5e1fbb..50cd307 100755
 --- a/configure
 +++ b/configure
-@@ -201,6 +201,7 @@ External library support:
-   --disable-bzlib          disable bzlib [autodetect]
+@@ -204,6 +204,7 @@ External library support:
+   --enable-cairo           enable cairo [no]
    --disable-coreimage      disable Apple CoreImage framework [autodetect]
    --enable-chromaprint     enable audio fingerprinting with chromaprint [no]
 +  --enable-fcvvdp          enable fcvvdp quality metric filter [no]
    --enable-frei0r          enable frei0r video filtering [no]
    --enable-gcrypt          enable gcrypt, needed for rtmp(t)e support
                             if openssl, librtmp or gmp is not used [no]
-@@ -1920,6 +1921,7 @@ EXTERNAL_LIBRARY_LIST="
-     $EXTERNAL_LIBRARY_VERSION3_LIST
+@@ -2048,6 +2049,7 @@ EXTERNAL_LIBRARY_LIST="
      $EXTERNAL_LIBRARY_GPLV3_LIST
+     cairo
      chromaprint
 +    fcvvdp
      gcrypt
      gnutls
      jni
-@@ -3957,6 +3959,7 @@ drawtext_filter_suggest="libfontconfig libfribidi"
+@@ -4166,6 +4168,7 @@ drawvg_filter_deps="cairo"
  elbg_filter_deps="avcodec"
  eq_filter_deps="gpl"
  erosion_opencl_filter_deps="opencl"
@@ -40,19 +40,19 @@ index 732de59292..4a7d828107 100755
  find_rect_filter_deps="avcodec avformat gpl"
  flip_vulkan_filter_deps="vulkan spirv_compiler"
  flite_filter_deps="libflite threads"
-@@ -7039,6 +7042,7 @@ enabled libdc1394         && require_pkg_config libdc1394 libdc1394-2 dc1394/dc1
+@@ -7245,6 +7248,7 @@ enabled libdc1394         && require_pkg_config libdc1394 libdc1394-2 dc1394/dc1
  enabled libdrm            && check_pkg_config libdrm libdrm xf86drm.h drmGetVersion
- enabled libdvdnav         && require_pkg_config libdvdnav "dvdnav >= 6.1.1" dvdnav/dvdnav.h dvdnav_open2
- enabled libdvdread        && require_pkg_config libdvdread "dvdread >= 6.1.2" dvdread/dvd_reader.h DVDOpen2
+ enabled libdvdnav         && require_pkg_config libdvdnav "dvdnav >= 6.1.0" dvdnav/dvdnav.h dvdnav_open2
+ enabled libdvdread        && require_pkg_config libdvdread "dvdread >= 6.1.1" dvdread/dvd_reader.h DVDOpen2
 +enabled fcvvdp            && require fcvvdp cvvdp.h cvvdp_create -lcvvdp $libm_extralibs
  enabled libfdk_aac        && { check_pkg_config libfdk_aac fdk-aac "fdk-aac/aacenc_lib.h" aacEncOpen ||
                                 { require libfdk_aac fdk-aac/aacenc_lib.h aacEncOpen -lfdk-aac &&
                                   warn "using libfdk without pkg-config"; } }
 diff --git a/doc/filters.texi b/doc/filters.texi
-index 0b0663cd9d..e0a58ec7e9 100644
+index f76d69e..3285182 100644
 --- a/doc/filters.texi
 +++ b/doc/filters.texi
-@@ -13690,6 +13690,129 @@ fftfilt=dc_Y=0:weight_Y='exp(-4 * ((Y+X)/(W+H)))'
+@@ -14158,6 +14158,129 @@ fftfilt=dc_Y=0:weight_Y='exp(-4 * ((Y+X)/(W+H)))'
  
  @end itemize
  
@@ -183,10 +183,10 @@ index 0b0663cd9d..e0a58ec7e9 100644
  
  Extract a single field from an interlaced image using stride
 diff --git a/libavfilter/Makefile b/libavfilter/Makefile
-index 07fb4c3d6c..3b2c7a3742 100644
+index e00652e..29cf658 100644
 --- a/libavfilter/Makefile
 +++ b/libavfilter/Makefile
-@@ -445,6 +445,7 @@ OBJS-$(CONFIG_PROCAMP_VAAPI_FILTER)          += vf_procamp_vaapi.o vaapi_vpp.o
+@@ -454,6 +454,7 @@ OBJS-$(CONFIG_PROCAMP_VAAPI_FILTER)          += vf_procamp_vaapi.o vaapi_vpp.o
  OBJS-$(CONFIG_PROGRAM_OPENCL_FILTER)         += vf_program_opencl.o opencl.o framesync.o
  OBJS-$(CONFIG_PSEUDOCOLOR_FILTER)            += vf_pseudocolor.o
  OBJS-$(CONFIG_PSNR_FILTER)                   += vf_psnr.o framesync.o psnr.o
@@ -195,10 +195,10 @@ index 07fb4c3d6c..3b2c7a3742 100644
  OBJS-$(CONFIG_QP_FILTER)                     += vf_qp.o
  OBJS-$(CONFIG_QUIRC_FILTER)                  += vf_quirc.o
 diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
-index cca4ce0288..427766f357 100644
+index 931ac84..3e40d23 100644
 --- a/libavfilter/allfilters.c
 +++ b/libavfilter/allfilters.c
-@@ -416,6 +416,7 @@ extern const FFFilter ff_vf_procamp_vaapi;
+@@ -424,6 +424,7 @@ extern const FFFilter ff_vf_procamp_vaapi;
  extern const FFFilter ff_vf_program_opencl;
  extern const FFFilter ff_vf_pseudocolor;
  extern const FFFilter ff_vf_psnr;
@@ -208,7 +208,7 @@ index cca4ce0288..427766f357 100644
  extern const FFFilter ff_vf_qrencode;
 diff --git a/libavfilter/vf_fcvvdp.c b/libavfilter/vf_fcvvdp.c
 new file mode 100644
-index 0000000000..1bf1d6572f
+index 0000000..1bf1d65
 --- /dev/null
 +++ b/libavfilter/vf_fcvvdp.c
 @@ -0,0 +1,469 @@
@@ -682,5 +682,5 @@ index 0000000000..1bf1d6572f
 +    FILTER_PIXFMTS_ARRAY(pix_fmts),
 +};
 -- 
-2.53.0
+2.52.1
 
