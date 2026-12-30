@@ -609,22 +609,28 @@ test "HDR video preserves a near-black checkerboard against a bright reference" 
     }
 }
 
-test "dark HDR flicker survives temporal filtering" {
+test "dark SDR and HDR flicker survives temporal filtering" {
+    // Linear gray equivalents of limited-range 16-bit Y codes 59065, 9975 and 9978.
+    try expectFlicker(c.CVVDP_DISPLAY_STANDARD_FHD, 0.9500091, .{ 0.0028419104, 0.0028456825 }, 9.88635);
+    try expectFlicker(c.CVVDP_DISPLAY_STANDARD_HDR_LINEAR, 10, .{ 0.000499775, 0.000500225 }, 9.86301);
+}
+
+fn expectFlicker(model: c_uint, reference: f32, levels: [2]f32, expected: f64) !void {
     const side = 17; // Exercise SIMD blocks and the scalar tail.
-    const bright: [side * side * 3]f32 = @splat(10);
+    const bright: [side * side * 3]f32 = @splat(reference);
     var dark: [bright.len]f32 = undefined;
     const ref = makeCvvdpImage(&bright, side, side, 0, c.CVVDP_PIXEL_FORMAT_RGB_FLOAT, c.CVVDP_COLORSPACE_LINEAR);
     var dis = ref;
     dis.data = &dark;
     var ctx: ?*c.FcvvdpCtx = null;
-    try std.testing.expect(c.cvvdp_create(side, side, 30, c.CVVDP_DISPLAY_STANDARD_HDR_LINEAR, 1, null, &ctx) == c.CVVDP_OK);
+    try std.testing.expect(c.cvvdp_create(side, side, 30, model, 1, null, &ctx) == c.CVVDP_OK);
     defer c.cvvdp_destroy(ctx);
     var result: c.FcvvdpResult = undefined;
     for (0..30) |i| {
-        @memset(&dark, if ((i / 3) % 2 == 0) 0.000499775 else 0.000500225);
+        @memset(&dark, levels[(i / 3) % 2]);
         try std.testing.expect(c.cvvdp_process_frame(ctx, &ref, &dis, &result) == c.CVVDP_OK);
     }
-    try std.testing.expectApproxEqAbs(9.86301, result.jod, 0.005);
+    try std.testing.expectApproxEqAbs(expected, result.jod, 0.005);
 }
 
 pub fn main(init: std.process.Init) !void {

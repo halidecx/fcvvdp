@@ -679,7 +679,7 @@ FcvvdpError cvvdp_create(const int width, const int height, const float fps,
 
     FcvvdpError err;
     if ((err = cvvdp_csf_init(&c->csf, width, height, c->display.ppd)) != CVVDP_OK) goto fail;
-    const size_t pitch = cvvdp_history_pitch(width, display.is_hdr);
+    const size_t pitch = cvvdp_history_pitch(width);
     if ((err = cvvdp_temporal_ring_init(&c->ring, pitch * height, fps)) != CVVDP_OK) goto fail;
     err = CVVDP_ERROR_OUT_OF_MEMORY;
 

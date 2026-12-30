@@ -154,10 +154,10 @@ typedef struct TemporalFilter {
 
 /* Store (ref, dis - ref) per pixel. Below half the reference luminance,
  * store dis directly and tag it by negating reference Y. For these pixels
- * FP16 can erase dark HDR flicker, so save the rounding error at the end
+ * FP16 can erase dark flicker, so save the rounding error at the end
  * of the row. Only tagged blocks access it. Sizes are in ring elements. */
-static inline size_t cvvdp_history_pitch(int width, bool hdr) {
-    return (size_t)width * (hdr && CVVDP_RING_FP16 ? 7 : 6);
+static inline size_t cvvdp_history_pitch(int width) {
+    return (size_t)width * (6 + CVVDP_RING_FP16);
 }
 
 typedef struct TemporalRingBuf {
