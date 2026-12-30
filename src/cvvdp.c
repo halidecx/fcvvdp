@@ -25,9 +25,31 @@
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
+#include <limits.h>
 
 static const CvvdpSimdDispatch* g_cvvdp_dispatch = NULL;
 static pthread_once_t g_cvvdp_dispatch_once = PTHREAD_ONCE_INIT;
+
+static float g_srgb_u8_lut[256];
+static pthread_once_t g_srgb_u8_once = PTHREAD_ONCE_INIT;
+
+static float g_srgb_u16_lut[65536];
+static pthread_once_t g_srgb_u16_once = PTHREAD_ONCE_INIT;
+
+static inline float srgb_to_linear(const float v) {
+    if (v <= 0.04045f) return v / 12.92f;
+    return powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+static void cvvdp_init_srgb_u8_once(void) {
+    for (int i = 0; i < 256; i++)
+        g_srgb_u8_lut[i] = srgb_to_linear((float)i / 255.0f);
+}
+
+static void cvvdp_init_srgb_u16_once(void) {
+    for (int i = 0; i < 65536; i++)
+        g_srgb_u16_lut[i] = srgb_to_linear((float)i / 65535.0f);
+}
 
 static void cvvdp_init_dispatch_once(void) {
     g_cvvdp_dispatch = cvvdp_resolve_dispatch();
@@ -43,2027 +65,881 @@ const CvvdpSimdDispatch* cvvdp_resolve_dispatch(void) {
     return &cvvdp_dispatch_c;
 }
 
-#define cvvdp_apply_display_impl(d, s, e) \
-    g_cvvdp_dispatch->apply_display((d), (s), (e))
-#define cvvdp_rgb_to_xyz_impl(d, s, e) \
-    g_cvvdp_dispatch->rgb_to_xyz((d), (s), (e))
-#define cvvdp_xyz_to_dkl_impl(d, s, e) \
-    g_cvvdp_dispatch->xyz_to_dkl((d), (s), (e))
-#define cvvdp_compute_temporal_channels_impl(d, s, e) \
-    g_cvvdp_dispatch->compute_temporal_channels((d), (s), (e))
-#define cvvdp_gauss_pyr_reduce_impl(d, s, e) \
-    g_cvvdp_dispatch->gauss_pyr_reduce((d), (s), (e))
-#define cvvdp_gauss_pyr_expand_impl(d, s, e) \
-    g_cvvdp_dispatch->gauss_pyr_expand((d), (s), (e))
-#define cvvdp_contrast_impl(d, s, e) \
-    g_cvvdp_dispatch->contrast((d), (s), (e))
-#define cvvdp_luma_contrast_impl(d, s, e) \
-    g_cvvdp_dispatch->luma_contrast((d), (s), (e))
-#define cvvdp_normalize_impl(d, s, e) \
-    g_cvvdp_dispatch->normalize((d), (s), (e))
-#define cvvdp_min_abs_impl(d, s, e) \
-    g_cvvdp_dispatch->min_abs((d), (s), (e))
-#define cvvdp_blur_horizontal_impl(d, s, e) \
-    g_cvvdp_dispatch->blur_horizontal((d), (s), (e))
-#define cvvdp_blur_vertical_impl(d, s, e) \
-    g_cvvdp_dispatch->blur_vertical((d), (s), (e))
-#define cvvdp_baseband_diff_impl(d, s, e) \
-    g_cvvdp_dispatch->baseband_diff((d), (s), (e))
-
-static inline float srgb_to_linear(const float v) {
-    if (v <= 0.04045f) return v / 12.92f;
-    return powf((v + 0.055f) / 1.055f, 2.4f);
+static inline void cvvdp_cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
 }
 
-static bool cvvdp_thread_pool_is_active(const CvvdpThreadPool* const pool) {
-    return pool != NULL && pool->worker_count > 0;
-}
-
-static void cvvdp_run_task_range(CvvdpThreadPool* const pool,
-                                 CvvdpTaskFn const task,
-                                 void* const task_data,
-                                 const int item_count,
-                                 const int chunk_size)
+static void cvvdp_run_task_range(CvvdpThreadPool* const pool, CvvdpTaskFn const task,
+                                 void* const task_data, const int item_count,
+                                 const int chunk_size, const int worker_id)
 {
     for (;;) {
-        const int start = atomic_fetch_add_explicit(&pool->next_index,
-                                                    chunk_size,
-                                                    memory_order_relaxed);
+        const int start = atomic_fetch_add_explicit(&pool->next_index, chunk_size, memory_order_relaxed);
         if (start >= item_count) break;
-        const int end = imin(start + chunk_size, item_count);
-        task(task_data, start, end);
+        task(task_data, start, imin(start + chunk_size, item_count), worker_id);
     }
 }
 
+#define CVVDP_POOL_SPIN_ITERS 4000
+
 static void* cvvdp_thread_pool_worker(void* arg) {
-    CvvdpThreadPool* const pool = (CvvdpThreadPool*)arg;
+    CvvdpWorkerArg* const warg = (CvvdpWorkerArg*)arg;
+    CvvdpThreadPool* const pool = warg->pool;
+    const int worker_id = warg->worker_id;
     int generation = 0;
 
-    pthread_mutex_lock(&pool->mutex);
     for (;;) {
-        while (!pool->stop && pool->generation == generation)
-            pthread_cond_wait(&pool->work_cond, &pool->mutex);
-
-        if (pool->stop) break;
-
-        generation = pool->generation;
-        CvvdpTaskFn const task = pool->task;
-        void* const task_data = pool->task_data;
-        const int item_count = pool->item_count;
-        const int chunk_size = pool->chunk_size;
-
-        pthread_mutex_unlock(&pool->mutex);
-        cvvdp_run_task_range(pool, task, task_data, item_count, chunk_size);
-        pthread_mutex_lock(&pool->mutex);
-
-        pool->remaining--;
-        if (pool->remaining == 0)
+        int cur_gen = atomic_load_explicit(&pool->generation, memory_order_acquire);
+        for (int s = 0; s < CVVDP_POOL_SPIN_ITERS && cur_gen == generation &&
+                        !atomic_load_explicit(&pool->stop, memory_order_acquire); s++) {
+            cvvdp_cpu_relax();
+            cur_gen = atomic_load_explicit(&pool->generation, memory_order_acquire);
+        }
+        if (cur_gen == generation && !atomic_load_explicit(&pool->stop, memory_order_acquire)) {
+            pthread_mutex_lock(&pool->mutex);
+            atomic_fetch_add_explicit(&pool->sleeping_workers, 1, memory_order_seq_cst);
+            while (!atomic_load_explicit(&pool->stop, memory_order_seq_cst) &&
+                   atomic_load_explicit(&pool->generation, memory_order_seq_cst) == generation)
+                pthread_cond_wait(&pool->work_cond, &pool->mutex);
+            atomic_fetch_sub_explicit(&pool->sleeping_workers, 1, memory_order_seq_cst);
+            cur_gen = atomic_load_explicit(&pool->generation, memory_order_acquire);
+            pthread_mutex_unlock(&pool->mutex);
+        }
+        if (atomic_load_explicit(&pool->stop, memory_order_acquire)) break;
+        generation = cur_gen;
+        cvvdp_run_task_range(pool, pool->task, pool->task_data, pool->item_count, pool->chunk_size, worker_id);
+        if (atomic_fetch_sub_explicit(&pool->remaining, 1, memory_order_seq_cst) == 1 &&
+            atomic_load_explicit(&pool->main_sleeping, memory_order_seq_cst)) {
+            pthread_mutex_lock(&pool->mutex);
             pthread_cond_signal(&pool->done_cond);
+            pthread_mutex_unlock(&pool->mutex);
+        }
     }
-    pthread_mutex_unlock(&pool->mutex);
-
     return NULL;
 }
 
 static unsigned get_threadcnt(const unsigned threads) {
-    return threads ? threads : (unsigned)sysconf(_SC_NPROCESSORS_ONLN);
-}
-
-static CvvdpThreadPool* cvvdp_thread_pool_create(const unsigned total_threads) {
-    if (total_threads <= 1) return NULL;
-
-    CvvdpThreadPool* const pool =
-        (CvvdpThreadPool*)calloc(1, sizeof(CvvdpThreadPool));
-    if (!pool) return NULL;
-
-    pool->worker_count =
-        imin(total_threads - 1, CVVDP_MAX_THREADS - 1);
-
-    bool mutex_ready = false;
-    bool work_cond_ready = false;
-    bool done_cond_ready = false;
-
-    if (pthread_mutex_init(&pool->mutex, NULL) == 0)
-        mutex_ready = true;
-    if (mutex_ready && pthread_cond_init(&pool->work_cond, NULL) == 0)
-        work_cond_ready = true;
-    if (work_cond_ready && pthread_cond_init(&pool->done_cond, NULL) == 0)
-        done_cond_ready = true;
-
-    if (!done_cond_ready) {
-        if (work_cond_ready) pthread_cond_destroy(&pool->work_cond);
-        if (mutex_ready) pthread_mutex_destroy(&pool->mutex);
-        free(pool);
-        return NULL;
-    }
-
-    for (int i = 0; i < pool->worker_count; i++)
-        if (pthread_create(&pool->threads[i], NULL,
-                           cvvdp_thread_pool_worker, pool) != 0)
-        {
-            pthread_mutex_lock(&pool->mutex);
-            pool->stop = true;
-            pthread_cond_broadcast(&pool->work_cond);
-            pthread_mutex_unlock(&pool->mutex);
-            for (int j = 0; j < i; j++)
-                pthread_join(pool->threads[j], NULL);
-            pthread_mutex_destroy(&pool->mutex);
-            pthread_cond_destroy(&pool->work_cond);
-            pthread_cond_destroy(&pool->done_cond);
-            free(pool);
-            return NULL;
-        }
-
-    return pool;
+    long count = threads ? 0 : sysconf(_SC_NPROCESSORS_ONLN);
+    unsigned requested = threads ? threads : (count > 0 ? (unsigned)count : 1);
+    return requested > CVVDP_MAX_THREADS ? CVVDP_MAX_THREADS : requested;
 }
 
 static void cvvdp_thread_pool_destroy(CvvdpThreadPool* const pool) {
     if (!pool) return;
-
     pthread_mutex_lock(&pool->mutex);
-    pool->stop = true;
+    atomic_store_explicit(&pool->stop, true, memory_order_seq_cst);
     pthread_cond_broadcast(&pool->work_cond);
     pthread_mutex_unlock(&pool->mutex);
-
-    for (int i = 0; i < pool->worker_count; i++)
-        pthread_join(pool->threads[i], NULL);
-
+    for (int i = 0; i < pool->worker_count; i++) pthread_join(pool->threads[i], NULL);
     pthread_mutex_destroy(&pool->mutex);
     pthread_cond_destroy(&pool->work_cond);
     pthread_cond_destroy(&pool->done_cond);
     free(pool);
 }
 
-static void cvvdp_parallel_for(CvvdpThreadPool* const pool,
-                               const int item_count,
-                               const int min_chunk_size,
-                               CvvdpTaskFn const task,
-                               void* const task_data)
-{
-    if (item_count <= 0) return;
+static CvvdpThreadPool* cvvdp_thread_pool_create(const unsigned total_threads) {
+    if (total_threads <= 1) return NULL;
+    CvvdpThreadPool* const pool = aligned_alloc(_Alignof(CvvdpThreadPool), sizeof(CvvdpThreadPool));
+    if (!pool) return NULL;
+    const int want = (int)total_threads - 1;
+    atomic_init(&pool->next_index, 0); atomic_init(&pool->generation, 0);
+    atomic_init(&pool->remaining, 0);  atomic_init(&pool->sleeping_workers, 0);
+    atomic_init(&pool->main_sleeping, false); atomic_init(&pool->stop, false);
 
-    const int participant_count = pool ? pool->worker_count + 1 : 1;
-    const int chunk_size = imax(
-        min_chunk_size,
-        (item_count + participant_count * 4 - 1) / (participant_count * 4));
+    if (pthread_mutex_init(&pool->mutex, NULL) != 0) { free(pool); return NULL; }
+    if (pthread_cond_init(&pool->work_cond, NULL) != 0) { pthread_mutex_destroy(&pool->mutex); free(pool); return NULL; }
+    if (pthread_cond_init(&pool->done_cond, NULL) != 0) { pthread_cond_destroy(&pool->work_cond); pthread_mutex_destroy(&pool->mutex); free(pool); return NULL; }
 
-    if (!pool || pool->worker_count == 0 || item_count <= chunk_size) {
-        task(task_data, 0, item_count);
-        return;
+    for (int i = 0; i < want; i++) {
+        pool->worker_args[i] = (CvvdpWorkerArg){ pool, i + 1 };
+        if (pthread_create(&pool->threads[i], NULL, cvvdp_thread_pool_worker, &pool->worker_args[i]) != 0) {
+            pool->worker_count = i;
+            cvvdp_thread_pool_destroy(pool);
+            return NULL;
+        }
     }
-
-    pthread_mutex_lock(&pool->mutex);
-    pool->task = task;
-    pool->task_data = task_data;
-    pool->item_count = item_count;
-    pool->chunk_size = chunk_size;
-    atomic_store_explicit(&pool->next_index, 0, memory_order_relaxed);
-    pool->remaining = pool->worker_count + 1;
-    pool->generation++;
-    pthread_cond_broadcast(&pool->work_cond);
-    pthread_mutex_unlock(&pool->mutex);
-
-    cvvdp_run_task_range(pool, task, task_data, item_count, chunk_size);
-
-    pthread_mutex_lock(&pool->mutex);
-    pool->remaining--;
-    if (pool->remaining == 0)
-        pthread_cond_signal(&pool->done_cond);
-    while (pool->remaining != 0)
-        pthread_cond_wait(&pool->done_cond, &pool->mutex);
-    pthread_mutex_unlock(&pool->mutex);
+    pool->worker_count = want;
+    return pool;
 }
 
-static void cvvdp_csf_sensitivities(const Csf* const csf,
-                                    const float L_bkg_val,
-                                    const int band,
-                                    float sensitivities[4])
+static void cvvdp_parallel_for(CvvdpThreadPool* const pool, const int item_count,
+                               const int min_chunk_size, CvvdpTaskFn const task, void* const task_data)
 {
-    float frac = 31.0f * (log10f(L_bkg_val) - LOG10_L_BKG[0]) /
-        (LOG10_L_BKG[31] - LOG10_L_BKG[0]);
+    if (item_count <= 0) return;
+    const int pcnt = pool ? pool->worker_count + 1 : 1;
+    const int chunk = imax(min_chunk_size, (item_count + pcnt * 4 - 1) / (pcnt * 4));
+    if (!pool || pool->worker_count == 0 || item_count <= chunk) { task(task_data, 0, item_count, 0); return; }
 
-    const int i_min = iclip((int)frac, 0, 30);
-    const int i_max = i_min + 1;
-    frac = fclip(frac - (float)i_min, 0.0f, 1.0f);
-
-    for (int channel = 0; channel < 4; channel++) {
-        const float* const lut =
-            csf->log_S_LUT + (band * 4 + channel) * CVVDP_LUT_SIZE;
-        const float log_S = lut[i_min] * (1.0f - frac) + lut[i_max] *
-            frac + CVVDP_SENSITIVITY_CORRECTION / 20.0f;
-        sensitivities[channel] = powf(10.0f, log_S);
+    pool->task = task; pool->task_data = task_data; pool->item_count = item_count; pool->chunk_size = chunk;
+    atomic_store_explicit(&pool->next_index, 0, memory_order_relaxed);
+    atomic_store_explicit(&pool->remaining, pool->worker_count + 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&pool->generation, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&pool->sleeping_workers, memory_order_seq_cst) > 0) {
+        pthread_mutex_lock(&pool->mutex);
+        pthread_cond_broadcast(&pool->work_cond);
+        pthread_mutex_unlock(&pool->mutex);
+    }
+    cvvdp_run_task_range(pool, task, task_data, item_count, chunk, 0);
+    if (atomic_fetch_sub_explicit(&pool->remaining, 1, memory_order_seq_cst) > 1) {
+        for (int s = 0; s < CVVDP_POOL_SPIN_ITERS; s++) {
+            if (atomic_load_explicit(&pool->remaining, memory_order_acquire) == 0) return;
+            cvvdp_cpu_relax();
+        }
+        pthread_mutex_lock(&pool->mutex);
+        atomic_store_explicit(&pool->main_sleeping, true, memory_order_seq_cst);
+        while (atomic_load_explicit(&pool->remaining, memory_order_seq_cst) != 0)
+            pthread_cond_wait(&pool->done_cond, &pool->mutex);
+        atomic_store_explicit(&pool->main_sleeping, false, memory_order_seq_cst);
+        pthread_mutex_unlock(&pool->mutex);
     }
 }
 
 const char* cvvdp_error_string(const FcvvdpError error) {
-    switch (error) {
-        case CVVDP_OK: return "Success";
-        case CVVDP_ERROR_NULL_POINTER: return "Null pointer";
-        case CVVDP_ERROR_INVALID_DIMENSIONS: return "Invalid dimensions";
-        case CVVDP_ERROR_INVALID_FORMAT: return "Invalid format";
-        case CVVDP_ERROR_INVALID_MODEL: return "Invalid display model";
-        case CVVDP_ERROR_OUT_OF_MEMORY: return "Out of memory";
-        case CVVDP_ERROR_DIMENSION_MISMATCH: return "Dimension mismatch";
-        case CVVDP_ERROR_NOT_INITIALIZED: return "Not initialized";
-        default: return "Unknown error";
-    }
+    static const char* const names[] = {
+        "Success", "Null pointer", "Invalid dimensions", "Invalid format",
+        "Invalid display model", "Out of memory", "Dimension mismatch", "Not initialized",
+    };
+    const unsigned idx = 0u - (unsigned)error;
+    return idx < sizeof(names) / sizeof(names[0]) ? names[idx] : "Unknown error";
 }
 
-static float cvvdp_compute_ppd(const Display* display) {
-    const float ar =
-        (float)display->resolution_width / (float)display->resolution_height;
-    const float diag_mm = display->diagonal_size_inches * 25.4f;
-    const float height_m =
-        sqrtf(diag_mm * diag_mm / (1.0f + ar * ar)) / 1000.0f;
-    const float width_m = ar * height_m;
-
-    const float pix_deg =
-        2.0f * 180.0f *
-            atanf(0.5f * width_m /
-                  (float)display->resolution_width
-                  / display->viewing_distance_meters)
-                 / (float)M_PI;
-    return 1.0f / pix_deg;
+static float cvvdp_compute_ppd(const Display* d) {
+    const float ar = (float)d->resolution_width / (float)d->resolution_height;
+    const float diag_mm = d->diagonal_size_inches * 25.4f;
+    const float width_m = ar * sqrtf(diag_mm * diag_mm / (1.0f + ar * ar)) / 1000.0f;
+    return (float)M_PI / (360.0f * atanf(0.5f * width_m / (float)d->resolution_width / d->viewing_distance_meters));
 }
 
-static float cvvdp_diagonal_inches_from_fov(const float viewing_dist_meters,
-                                            const float fov_diag_deg)
-{
-    const float fov_rad = fov_diag_deg * (float)M_PI / 180.0f;
-    const float diagonal_meters =
-        2.0f * viewing_dist_meters * tanf(fov_rad * 0.5f);
-    return diagonal_meters / 0.0254f;
+typedef struct DisplayPreset {
+    FcvvdpDisplayModel model;
+    unsigned w, h;
+    float dist, diag, peak, contrast, ambient;
+    bool is_hdr;
+} DisplayPreset;
+
+// -ffast-math permits the compiler to assume isfinite() is always true.
+static bool finite_float(float x) {
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
-static void cvvdp_set_display(Display* const display,
-                              const int resolution_width,
-                              const int resolution_height,
-                              const float viewing_distance_meters,
-                              const float diagonal_size_inches,
-                              const float max_luminance,
-                              const float contrast,
-                              const float ambient_light,
-                              const bool is_hdr)
-{
-    display->resolution_width = resolution_width;
-    display->resolution_height = resolution_height;
-    display->viewing_distance_meters = viewing_distance_meters;
-    display->diagonal_size_inches = diagonal_size_inches;
-    display->max_luminance = max_luminance;
-    display->contrast = contrast;
-    display->ambient_light = ambient_light;
-    display->reflectivity = 0.005f;
-    display->exposure = 1.0f;
-    display->is_hdr = is_hdr;
-}
-
-static void cvvdp_init_display(Display* const display,
-                               const FcvvdpDisplayModel model,
-                               const FcvvdpDisplayParams* custom)
-{
-    display->exposure = 1.0f;
-
-    if (model == CVVDP_DISPLAY_CUSTOM && custom != NULL) {
-        display->resolution_width = custom->resolution_width;
-        display->resolution_height = custom->resolution_height;
-        display->viewing_distance_meters = custom->viewing_distance_meters;
-        display->diagonal_size_inches = custom->diagonal_size_inches;
-        display->max_luminance = custom->max_luminance;
-        display->contrast = custom->contrast;
-        display->ambient_light = custom->ambient_light;
-        display->reflectivity = custom->reflectivity;
-        display->is_hdr = custom->is_hdr;
+static bool cvvdp_init_display(Display* const d, const FcvvdpDisplayModel model, const FcvvdpDisplayParams* custom) {
+    if (model == CVVDP_DISPLAY_CUSTOM) {
+        if (!custom || custom->resolution_width <= 0 || custom->resolution_height <= 0 ||
+            !finite_float(custom->viewing_distance_meters) || custom->viewing_distance_meters <= 0 ||
+            !finite_float(custom->diagonal_size_inches) || custom->diagonal_size_inches <= 0 ||
+            !finite_float(custom->max_luminance) || custom->max_luminance <= 0 ||
+            !finite_float(custom->contrast) || custom->contrast < 1 ||
+            !finite_float(custom->ambient_light) || custom->ambient_light < 0 ||
+            !finite_float(custom->reflectivity) || custom->reflectivity < 0 || custom->reflectivity > 1)
+            return false;
+        *d = (Display){
+            custom->resolution_width, custom->resolution_height, custom->viewing_distance_meters,
+            custom->diagonal_size_inches, custom->max_luminance, custom->contrast,
+            custom->ambient_light, custom->reflectivity, 1.0f, custom->is_hdr, 0, 0, 0
+        };
     } else {
-        switch (model) {
-            case CVVDP_DISPLAY_STANDARD_4K:
-                cvvdp_set_display(display, 3840, 2160, 0.7472f, 30.0f,
-                                  200.0f, 1000.0f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_STANDARD_HDR_PQ:
-            case CVVDP_DISPLAY_STANDARD_HDR_HLG:
-            case CVVDP_DISPLAY_STANDARD_HDR_LINEAR:
-                cvvdp_set_display(display, 3840, 2160, 0.7472f, 30.0f,
-                                  1500.0f, 1000000.0f, 10.0f, true);
-                break;
-            case CVVDP_DISPLAY_STANDARD_HDR_DARK:
-                cvvdp_set_display(display, 3840, 2160, 0.7472f, 30.0f,
-                                  1500.0f, 1000000.0f, 0.0f, true);
-                break;
-            case CVVDP_DISPLAY_STANDARD_HDR_LINEAR_ZOOM:
-                cvvdp_set_display(display, 3840, 2160, 0.25f, 30.0f,
-                                  10000.0f, 1000000.0f, 10.0f, true);
-                break;
-            case CVVDP_DISPLAY_STANDARD_HMD:
-                cvvdp_set_display(display, 1440, 1600, 3.0f,
-                                  cvvdp_diagonal_inches_from_fov(3.0f, 110.0f),
-                                  100.0f, 1000.0f, 0.0f, false);
-                break;
-            case CVVDP_DISPLAY_STANDARD_PHONE:
-                cvvdp_set_display(display, 2400, 1080, 0.4f, 6.0f, 500.0f,
-                                  10000.0f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_SDR_4K_30:
-                cvvdp_set_display(display, 3840, 2160, 0.6f, 30.0f, 100.0f,
-                                  1000.0f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_SDR_FHD_24:
-                cvvdp_set_display(display, 1920, 1080, 0.6f, 24.0f, 100.0f,
-                                  1000.0f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_HTC_VIVE_PRO:
-                cvvdp_set_display(display, 1440, 1600, 3.0f,
-                                  cvvdp_diagonal_inches_from_fov(3.0f, 110.0f),
-                                  133.3f, 1333.0f, 0.0f, false);
-                break;
-            case CVVDP_DISPLAY_IPHONE_12_PRO:
-                cvvdp_set_display(display, 2532, 1170, 0.508f, 6.1f, 825.0f,
-                                  2062500.0f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_IPHONE_14_PRO:
-                cvvdp_set_display(display, 2532, 1170, 0.508f, 6.1f, 1025.0f,
-                                  2562500.0f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_IPHONE_14_PRO_VERT:
-                cvvdp_set_display(display, 1170, 2532, 0.508f, 6.1f, 1025.0f,
-                                  2562500.0f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_IPHONE_14_PRO_HDR:
-                cvvdp_set_display(display, 2532, 1170, 0.508f, 6.1f, 1590.0f,
-                                  3975000.0f, 10.0f, true);
-                break;
-            case CVVDP_DISPLAY_IPHONE_14_PRO_HDR_VERT:
-                cvvdp_set_display(display, 1170, 2532, 0.508f, 6.1f, 1590.0f,
-                                  3975000.0f, 10.0f, true);
-                break;
-            case CVVDP_DISPLAY_IPAD_PRO_12_9:
-                cvvdp_set_display(display, 2732, 2048, 0.508f, 12.9f, 600.0f,
-                                  1621.6216f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_MACBOOK_PRO_16:
-                cvvdp_set_display(display, 3072, 1920, 0.635f, 16.0f, 500.0f,
-                                  1351.3513f, 250.0f, false);
-                break;
-            case CVVDP_DISPLAY_LG_OLED_2017_SDR:
-                cvvdp_set_display(display, 3840, 2160, 2.5654f, 64.5f, 272.0f,
-                                  19428.57f, 100.0f, false);
-                break;
-            case CVVDP_DISPLAY_LG_OLED_2017_HDR:
-                cvvdp_set_display(display, 3840, 2160, 2.5654f, 64.5f, 754.0f,
-                                  19842.105f, 100.0f, true);
-                break;
-            case CVVDP_DISPLAY_EIZO_CG3146:
-                cvvdp_set_display(display, 4096, 2160, 0.73406f, 31.063f,
-                                  300.0f, 3000.0f, 0.0f, false);
-                break;
-            case CVVDP_DISPLAY_65INCH_HDR_PQ_4KNIT:
-                cvvdp_set_display(display, 3840, 2160, 1.98f, 65.0f, 4000.0f,
-                                  1000000.0f, 5.0f, true);
-                break;
-            case CVVDP_DISPLAY_65INCH_HDR_PQ_2KNIT:
-                cvvdp_set_display(display, 3840, 2160, 1.98f, 65.0f, 2000.0f,
-                                  1000000.0f, 5.0f, true);
-                break;
-            case CVVDP_DISPLAY_65INCH_HDR_PQ_1KNIT:
-                cvvdp_set_display(display, 3840, 2160, 1.98f, 65.0f, 1000.0f,
-                                  1000000.0f, 5.0f, true);
-                break;
-            case CVVDP_DISPLAY_LG_OLED_2026_HDR_PQ:
-                cvvdp_set_display(display, 3840, 2160, 2.200148f, 64.9f,
-                                  3000.0f, 6000000.0f, 5.0f, true);
-                break;
-            case CVVDP_DISPLAY_CID22_MCOS:
-                cvvdp_set_display(display, 3840, 2160, 0.45f, 30.0f,
-                                  10000.0f, 1000000.0f, 0.1f, true);
-                break;
-            case CVVDP_DISPLAY_STANDARD_FHD:
-            default:
-                cvvdp_set_display(display, 1920, 1080, 0.6f, 24.0f, 200.0f,
-                                  1000.0f, 250.0f, false);
-                break;
-        }
+        static const DisplayPreset presets[] = {
+            { CVVDP_DISPLAY_STANDARD_4K,              3840, 2160, 0.7472f, 30.0f,   200.0f,  1000.0f,    250.0f, false },
+            { CVVDP_DISPLAY_STANDARD_HDR_PQ,          3840, 2160, 0.7472f, 30.0f,   1500.0f, 1000000.0f, 10.0f,  true  },
+            { CVVDP_DISPLAY_STANDARD_HDR_HLG,         3840, 2160, 0.7472f, 30.0f,   1500.0f, 1000000.0f, 10.0f,  true  },
+            { CVVDP_DISPLAY_STANDARD_HDR_LINEAR,      3840, 2160, 0.7472f, 30.0f,   1500.0f, 1000000.0f, 10.0f,  true  },
+            { CVVDP_DISPLAY_STANDARD_HDR_DARK,        3840, 2160, 0.7472f, 30.0f,   1500.0f, 1000000.0f, 0.0f,   true  },
+            { CVVDP_DISPLAY_STANDARD_HDR_LINEAR_ZOOM, 3840, 2160, 0.25f,   30.0f,   10000.0f,1000000.0f, 10.0f,  true  },
+            { CVVDP_DISPLAY_STANDARD_HMD,             1440, 1600, 3.0f,    0.0f,    100.0f,  1000.0f,    0.0f,   false },
+            { CVVDP_DISPLAY_STANDARD_PHONE,           2400, 1080, 0.4f,    6.0f,    500.0f,  10000.0f,   250.0f, false },
+            { CVVDP_DISPLAY_SDR_4K_30,                3840, 2160, 0.6f,    30.0f,   100.0f,  1000.0f,    250.0f, false },
+            { CVVDP_DISPLAY_SDR_FHD_24,               1920, 1080, 0.6f,    24.0f,   100.0f,  1000.0f,    250.0f, false },
+            { CVVDP_DISPLAY_HTC_VIVE_PRO,             1440, 1600, 3.0f,    0.0f,    133.3f,  1333.0f,    0.0f,   false },
+            { CVVDP_DISPLAY_IPHONE_12_PRO,            2532, 1170, 0.508f,  6.1f,    825.0f,  2062500.0f, 250.0f, false },
+            { CVVDP_DISPLAY_IPHONE_14_PRO,            2532, 1170, 0.508f,  6.1f,    1025.0f, 2562500.0f, 250.0f, false },
+            { CVVDP_DISPLAY_IPHONE_14_PRO_VERT,       1170, 2532, 0.508f,  6.1f,    1025.0f, 2562500.0f, 250.0f, false },
+            { CVVDP_DISPLAY_IPHONE_14_PRO_HDR,        2532, 1170, 0.508f,  6.1f,    1590.0f, 3975000.0f, 10.0f,  true  },
+            { CVVDP_DISPLAY_IPHONE_14_PRO_HDR_VERT,   1170, 2532, 0.508f,  6.1f,    1590.0f, 3975000.0f, 10.0f,  true  },
+            { CVVDP_DISPLAY_IPAD_PRO_12_9,            2732, 2048, 0.508f,  12.9f,   600.0f,  1621.6216f, 250.0f, false },
+            { CVVDP_DISPLAY_MACBOOK_PRO_16,           3072, 1920, 0.635f,  16.0f,   500.0f,  1351.3513f, 250.0f, false },
+            { CVVDP_DISPLAY_LG_OLED_2017_SDR,         3840, 2160, 2.5654f, 64.5f,   272.0f,  19428.57f,  100.0f, false },
+            { CVVDP_DISPLAY_LG_OLED_2017_HDR,         3840, 2160, 2.5654f, 64.5f,   754.0f,  19842.105f, 100.0f, true  },
+            { CVVDP_DISPLAY_EIZO_CG3146,              4096, 2160, 0.73406f,31.063f, 300.0f,  3000.0f,    0.0f,   false },
+            { CVVDP_DISPLAY_65INCH_HDR_PQ_4KNIT,      3840, 2160, 1.98f,   65.0f,   4000.0f, 1000000.0f, 5.0f,   true  },
+            { CVVDP_DISPLAY_65INCH_HDR_PQ_2KNIT,      3840, 2160, 1.98f,   65.0f,   2000.0f, 1000000.0f, 5.0f,   true  },
+            { CVVDP_DISPLAY_65INCH_HDR_PQ_1KNIT,      3840, 2160, 1.98f,   65.0f,   1000.0f, 1000000.0f, 5.0f,   true  },
+            { CVVDP_DISPLAY_LG_OLED_2026_HDR_PQ,      3840, 2160, 2.200148f,64.9f,  3000.0f, 6000000.0f, 5.0f,   true  },
+            { CVVDP_DISPLAY_CID22_MCOS,               3840, 2160, 0.45f,   30.0f,   10000.0f,1000000.0f, 0.1f,   true  },
+        };
+        const DisplayPreset fhd = { CVVDP_DISPLAY_STANDARD_FHD, 1920, 1080, 0.6f, 24.0f, 200.0f, 1000.0f, 250.0f, false };
+        const DisplayPreset* p = model == CVVDP_DISPLAY_STANDARD_FHD ? &fhd : NULL;
+        for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++)
+            if (presets[i].model == model) { p = &presets[i]; break; }
+        if (!p) return false;
+        const float diag = (p->diag > 0.0f) ? p->diag : (2.0f * p->dist * tanf(55.0f * (float)M_PI / 180.0f) / 0.0254f);
+        *d = (Display){ p->w, p->h, p->dist, diag, p->peak, p->contrast, p->ambient, 0.005f, 1.0f, p->is_hdr, 0, 0, 0 };
     }
-
-    display->ppd = cvvdp_compute_ppd(display);
-    display->black_level = display->max_luminance / display->contrast;
-    display->refl_level =
-        display->ambient_light * display->reflectivity / (float)M_PI;
+    d->ppd = cvvdp_compute_ppd(d);
+    d->black_level = d->max_luminance / d->contrast;
+    d->refl_level = d->ambient_light * d->reflectivity / (float)M_PI;
+    return finite_float(d->ppd) && d->ppd > 0 && d->ppd <= 1e6f &&
+           d->max_luminance + d->black_level + d->refl_level <= 30000.0f;
 }
 
-FcvvdpError cvvdp_get_display_params(const FcvvdpDisplayModel model,
-                                     FcvvdpDisplayParams* const out_params)
-{
-    if (out_params == NULL) return CVVDP_ERROR_NULL_POINTER;
-
-    Display display;
-    cvvdp_init_display(&display, model, NULL);
-
-    out_params->resolution_width = display.resolution_width;
-    out_params->resolution_height = display.resolution_height;
-    out_params->viewing_distance_meters = display.viewing_distance_meters;
-    out_params->diagonal_size_inches = display.diagonal_size_inches;
-    out_params->max_luminance = display.max_luminance;
-    out_params->contrast = display.contrast;
-    out_params->ambient_light = display.ambient_light;
-    out_params->reflectivity = display.reflectivity;
-    out_params->is_hdr = display.is_hdr;
-
+FcvvdpError cvvdp_get_display_params(const FcvvdpDisplayModel model, FcvvdpDisplayParams* const out) {
+    if (!out) return CVVDP_ERROR_NULL_POINTER;
+    Display d;
+    if (!cvvdp_init_display(&d, model, NULL)) return CVVDP_ERROR_INVALID_MODEL;
+    *out = (FcvvdpDisplayParams){
+        d.resolution_width, d.resolution_height, d.viewing_distance_meters, d.diagonal_size_inches,
+        d.max_luminance, d.contrast, d.ambient_light, d.reflectivity, d.is_hdr
+    };
     return CVVDP_OK;
 }
 
-// inverse real FFT for temporal filter generation
-static void cvvdp_inverse_rfft(const float* const input,
-                               const int input_size,
-                               float* const output,
-                               const int size)
-{
-    float* inp = cvvdp_alloc_float(input_size);
-    if (!inp) return;
-
-    memcpy(inp, input, input_size * sizeof(float));
-
-    if (input_size > size / 2)
-        inp[size / 2] /= 2.0f;
-    inp[0] /= 2.0f;
-
-    memset(output, 0, size * sizeof(float));
-    for (int i = 0; i < size; i++) {
-        for (int k = 0; k < input_size; k++)
-            output[(i + input_size - 1) % size] +=
-                2.0f * inp[k] * cosf(2.0f * (float)M_PI * k * i / size) / size;
-    }
-
-    free(inp);
+// The caller overwrites the frequency scratch buffer before each transform.
+static void cvvdp_inverse_rfft(float* const inp, const int in_sz, float* const output, const int size) {
+    if (in_sz > size / 2) inp[size / 2] *= 0.5f;
+    inp[0] *= 0.5f;
+    memset(output, 0, (size_t)size * sizeof(float));
+    for (int i = 0; i < size; i++)
+        for (int k = 0; k < in_sz; k++)
+            output[(i + in_sz - 1) % size] += 2.0f * inp[k] * cosf(2.0f * (float)M_PI * k * i / size) / size;
 }
 
-FcvvdpError cvvdp_temporal_filter_init(TemporalFilter *const filter,
-                                       const float fps)
-{
-    if (fps <= 0)
-        filter->size = 1;
-    else {
-        filter->size = (int)(ceilf(0.25f * fps / 2.0f) * 2) + 1;
-        if (filter->size < 1) filter->size = 1;
-    }
-
-    int fft_size = filter->size / 2 + 1;
-
-    for (int j = 0; j < 4; j++) {
-        filter->kernel[j] = cvvdp_alloc_float(filter->size);
-        if (!filter->kernel[j]) {
-            for (int k = 0; k < j; k++) {
-                free(filter->kernel[k]);
-                filter->kernel[k] = NULL;
-            }
-            return CVVDP_ERROR_OUT_OF_MEMORY;
-        }
-    }
-
-    float* freq = cvvdp_alloc_float(fft_size);
-    float* fft_domain = cvvdp_alloc_float(fft_size);
-    if (!freq || !fft_domain) {
-        for (int j = 0; j < 4; j++) {
-            free(filter->kernel[j]);
-            filter->kernel[j] = NULL;
-        }
-        free(freq);
-        free(fft_domain);
-        return CVVDP_ERROR_OUT_OF_MEMORY;
-    }
-
-    for (int i = 0; i < fft_size; i++)
-        freq[i] = fps * i / (2.0f * fft_size);
-
-    for (int j = 0; j < 4; j++) {
-        if (j < 3) {
-            for (int i = 0; i < fft_size; i++)
-                fft_domain[i] = expf(-powf(freq[i], CVVDP_BETA_TF[j]) / CVVDP_SIGMA_TF[j]);
-        } else {
-            for (int i = 0; i < fft_size; i++) {
-                float temp = powf(freq[i], CVVDP_BETA_TF[3]) - powf(5.0f, CVVDP_BETA_TF[3]);
-                temp *= temp;
-                fft_domain[i] = expf(-temp / CVVDP_SIGMA_TF[3]);
-            }
-        }
-
-        cvvdp_inverse_rfft(fft_domain, fft_size, filter->kernel[j], filter->size);
-    }
-
-    free(freq);
-    free(fft_domain);
-
-    return CVVDP_OK;
+static void cvvdp_temporal_filter_destroy(TemporalFilter* const f) {
+    for (int j = 0; j < 4; j++) { free(f->kernel[j]); f->kernel[j] = NULL; }
 }
 
-void cvvdp_temporal_filter_destroy(TemporalFilter* const filter) {
+static FcvvdpError cvvdp_temporal_filter_init(TemporalFilter* const f, const float fps) {
+    f->size = (fps <= 0) ? 1 : imax(1, (int)(ceilf(0.25f * fps / 2.0f) * 2) + 1);
+    const int n = f->size / 2 + 1;
+    float* freq = cvvdp_alloc_float(n), *dom = cvvdp_alloc_float(n);
+    if (!freq || !dom) goto fail;
     for (int j = 0; j < 4; j++)
-        if (filter->kernel[j]) {
-            free(filter->kernel[j]);
-            filter->kernel[j] = NULL;
+        if (!(f->kernel[j] = cvvdp_alloc_float(f->size))) goto fail;
+    for (int i = 0; i < n; i++) freq[i] = fps * i / (2.0f * n);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < n; i++) {
+            float x = powf(freq[i], CVVDP_BETA_TF[j]);
+            if (j == 3) { x -= powf(5.0f, CVVDP_BETA_TF[3]); x *= x; }
+            dom[i] = expf(-x / CVVDP_SIGMA_TF[j]);
         }
+        cvvdp_inverse_rfft(dom, n, f->kernel[j], f->size);
+    }
+    free(freq); free(dom);
+    return CVVDP_OK;
+fail:
+    free(freq); free(dom);
+    cvvdp_temporal_filter_destroy(f);
+    return CVVDP_ERROR_OUT_OF_MEMORY;
 }
 
-FcvvdpError cvvdp_temporal_ring_init(TemporalRingBuf* const ring,
-                                     const int width,
-                                     const int height,
-                                     const float fps)
-{
-    ring->width = width;
-    ring->height = height;
-    ring->num_frames = 0;
-    ring->current_index = 0;
-
-    FcvvdpError err = cvvdp_temporal_filter_init(&ring->filter, fps);
+static FcvvdpError cvvdp_temporal_ring_init(TemporalRingBuf* const r, const int w, const int h, const float fps) {
+    *r = (TemporalRingBuf){ .width = w, .height = h };
+    FcvvdpError err = cvvdp_temporal_filter_init(&r->filter, fps);
     if (err != CVVDP_OK) return err;
-
-    ring->max_frames = ring->filter.size;
-
-    size_t frame_size = (size_t)width * height * 3;
-    ring->data = cvvdp_alloc_float(frame_size * ring->max_frames);
-    if (!ring->data) {
-        cvvdp_temporal_filter_destroy(&ring->filter);
+    r->max_frames = r->filter.size;
+    const size_t frame = (size_t)w * h * 3;
+    if (r->max_frames > 1 && (frame > SIZE_MAX / sizeof(cvvdp_ring_t) / r->max_frames ||
+        !(r->data = calloc(frame * r->max_frames, sizeof(cvvdp_ring_t))))) {
+        cvvdp_temporal_filter_destroy(&r->filter);
         return CVVDP_ERROR_OUT_OF_MEMORY;
     }
-
     return CVVDP_OK;
 }
 
-void cvvdp_temporal_ring_destroy(TemporalRingBuf* const ring) {
-    if (ring->data) {
-        free(ring->data);
-        ring->data = NULL;
+static void cvvdp_temporal_ring_destroy(TemporalRingBuf* const r) {
+    free(r->data); r->data = NULL;
+    cvvdp_temporal_filter_destroy(&r->filter);
+}
+static void cvvdp_temporal_ring_reset(TemporalRingBuf* const r) { r->num_frames = 0; r->current_index = 0; }
+static cvvdp_ring_t* cvvdp_temporal_ring_advance(TemporalRingBuf* const r) {
+    r->num_frames = imin(r->max_frames, r->num_frames + 1);
+    r->current_index = (r->current_index + r->max_frames - 1) % r->max_frames;
+    return r->data + (size_t)r->current_index * (size_t)r->width * r->height * 3;
+}
+static const cvvdp_ring_t* cvvdp_temporal_ring_get_frame(const TemporalRingBuf* const r, int age) {
+    if (r->num_frames == 0) return NULL;
+    if (age >= r->num_frames) age = r->num_frames - 1;
+    return r->data + (size_t)((r->current_index + age) % r->max_frames) * (size_t)r->width * r->height * 3;
+}
+
+static float cvvdp_reduce_border_px(const float* const src, const int w, const int h, const int x, const int y) {
+    float v = 0.0f;
+    for (int dy = -2; dy <= 2; dy++) {
+        const float* const row = src + (size_t)cvvdp_reflect(y * 2 + dy, h) * w;
+        float s = 0.0f;
+        for (int dx = -2; dx <= 2; dx++) s += GAUSS_PYR_KERNEL[dx + 2] * row[cvvdp_reflect(x * 2 + dx, w)];
+        v += GAUSS_PYR_KERNEL[dy + 2] * s;
     }
-    cvvdp_temporal_filter_destroy(&ring->filter);
+    return v;
 }
 
-void cvvdp_temporal_ring_reset(TemporalRingBuf* const ring) {
-    ring->num_frames = 0;
-    ring->current_index = 0;
-}
-
-const float* cvvdp_temporal_ring_get_frame(const TemporalRingBuf* const ring,
-                                           int age)
-{
-    if (ring->num_frames == 0) return NULL;
-
-    if (age >= ring->num_frames) age = ring->num_frames - 1;
-
-    const size_t plane_size = (size_t)ring->width * ring->height * 3;
-    const int idx = (ring->current_index + age) % ring->max_frames;
-    return ring->data + idx * plane_size;
-}
-
-void cvvdp_temporal_ring_push(TemporalRingBuf* ring, const float* frame) {
-    ring->num_frames = imin(ring->max_frames, ring->num_frames + 1);
-    ring->current_index =
-        (ring->current_index + ring->max_frames - 1) % ring->max_frames;
-
-    size_t plane_size = (size_t)ring->width * ring->height * 3;
-    float* dst = ring->data + ring->current_index * plane_size;
-    memcpy(dst, frame, plane_size * sizeof(float));
-}
-
-static void cvvdp_apply_display_task(void* user_data,
-                                     const int start,
-                                     const int end)
-{
-    cvvdp_apply_display_impl((CvvdpApplyDisplayTaskData*)user_data,
-                             start, end);
-}
-
-static void cvvdp_rgb_to_xyz_task(void* user_data,
-                                  const int start,
-                                  const int end)
-{
-    cvvdp_rgb_to_xyz_impl((CvvdpColorTransformTaskData*)user_data,
-                          start, end);
-}
-
-static void cvvdp_xyz_to_dkl_task(void* user_data,
-                                  const int start,
-                                  const int end)
-{
-    cvvdp_xyz_to_dkl_impl((CvvdpColorTransformTaskData*)user_data,
-                          start, end);
-}
-
-static void cvvdp_compute_temporal_channels_task(void* user_data,
-                                                 const int start,
-                                                 const int end)
-{
-    cvvdp_compute_temporal_channels_impl(
-        (CvvdpTemporalChannelsTaskData*)user_data, start, end);
-}
-
-static void cvvdp_gauss_pyr_reduce_task(void* user_data,
-                                        const int start,
-                                        const int end)
-{
-    cvvdp_gauss_pyr_reduce_impl((CvvdpReduceTaskData*)user_data, start, end);
-}
-
-static void cvvdp_gauss_pyr_expand_task(void* user_data,
-                                        const int start,
-                                        const int end)
-{
-    cvvdp_gauss_pyr_expand_impl((CvvdpExpandTaskData*)user_data, start, end);
-}
-
-static void cvvdp_contrast_task(void* user_data,
-                                const int start,
-                                const int end)
-{
-    cvvdp_contrast_impl((CvvdpContrastTaskData*)user_data, start, end);
-}
-
-static void cvvdp_luma_contrast_task(void* user_data,
-                                     const int start,
-                                     const int end)
-{
-    cvvdp_luma_contrast_impl((CvvdpContrastTaskData*)user_data, start, end);
-}
-
-static void cvvdp_normalize_task(void* user_data,
-                                 const int start,
-                                 const int end)
-{
-    cvvdp_normalize_impl((CvvdpNormalizeTaskData*)user_data, start, end);
-}
-
-static void cvvdp_csf_weight_task(void* user_data,
-                                  const int start,
-                                  const int end)
-{
-    CvvdpCsfWeightTaskData* const data = (CvvdpCsfWeightTaskData*)user_data;
-    float sensitivities[4];
-    for (int i = start; i < end; i++) {
-        cvvdp_csf_sensitivities(data->csf, data->L_bkg[i], data->lev,
-                                sensitivities);
-        for (int ch = 0; ch < 4; ch++) {
-            const float s = sensitivities[ch] * data->ch_gain[ch];
-            data->ref_level[ch][i] *= s;
-            data->dst_level[ch][i] *= s;
-        }
-    }
-}
-
-static void cvvdp_min_abs_task(void* user_data,
-                               const int start,
-                               const int end)
-{
-    cvvdp_min_abs_impl((CvvdpMinAbsTaskData*)user_data, start, end);
-}
-
-static void cvvdp_blur_horizontal_task(void* user_data,
-                                       const int start,
-                                       const int end)
-{
-    cvvdp_blur_horizontal_impl((CvvdpBlurTaskData*)user_data, start, end);
-}
-
-static void cvvdp_blur_vertical_task(void* user_data,
-                                     const int start,
-                                     const int end)
-{
-    cvvdp_blur_vertical_impl((CvvdpBlurTaskData*)user_data, start, end);
-}
-
-static void cvvdp_masked_diff_task(void* user_data,
-                                   const int start,
-                                   const int end)
-{
-    CvvdpMaskedDiffTaskData* const data = (CvvdpMaskedDiffTaskData*)user_data;
-    const float wghts[4] =
-            {1.0f, CVVDP_CH_CHROM_W, CVVDP_CH_CHROM_W, CVVDP_CH_TRANS_W};
-    for (int i = start; i < end; i++) {
-        float cm[4];
-        for (int ch = 0; ch < 4; ch++)
-            cm[ch] = powf(data->pow_mask_c * data->blurred_min_abs[ch][i],
-                          CVVDP_MASK_Q[ch]);
-        for (int ch = 0; ch < 4; ch++) {
-            const float mask =
-                cm[0] * powf(2.0f, CVVDP_XCM_WEIGHTS[0 + ch]) +
-                cm[1] * powf(2.0f, CVVDP_XCM_WEIGHTS[4 + ch]) +
-                cm[2] * powf(2.0f, CVVDP_XCM_WEIGHTS[8 + ch]) +
-                cm[3] * powf(2.0f, CVVDP_XCM_WEIGHTS[12 + ch]);
-
-            const float diff = fabsf(data->ref_level[ch][i] - data->dst_level[ch][i]);
-            const float du = powf(diff, CVVDP_MASK_P) / (1.0f + mask);
-            const float d_val = data->max_v * du / (data->max_v + du);
-
-            data->d[ch * data->lev_size + i] = d_val * wghts[ch];
-        }
-    }
-}
-
-static void cvvdp_baseband_diff_task(void* user_data,
-                                     const int start,
-                                     const int end)
-{
-    cvvdp_baseband_diff_impl((CvvdpBasebandDiffTaskData*)user_data,
-                             start, end);
-}
-
-static void cvvdp_norm_task(void* user_data,
-                            const int start,
-                            const int end)
-{
-    CvvdpNormTaskData* const data = (CvvdpNormTaskData*)user_data;
-    for (int idx = start; idx < end; idx++) {
-        const int range_start = (idx * data->count) / data->participant_count;
-        const int range_end = ((idx + 1) * data->count) / data->participant_count;
-        double sum = 0.0;
-        if (data->power == 2) {
-            for (int i = range_start; i < range_end; i++) {
-                const double v = data->data[i];
-                sum += v * v;
-            }
-        } else {
-            for (int i = range_start; i < range_end; i++)
-                sum += pow(fabs((double)data->data[i]), data->power);
-        }
-        data->partials[idx] = sum;
-    }
-}
-
-void cvvdp_rgb_to_xyz(float* r, float* g, float* b, int count) {
-    CvvdpColorTransformTaskData task = {
-        .x = r,
-        .y = g,
-        .z = b,
-    };
-    cvvdp_rgb_to_xyz_impl(&task, 0, count);
-}
-
-static void cvvdp_rgb_to_xyz_interleaved(CvvdpThreadPool* const pool,
-                                         float* const frame,
-                                         const int count)
-{
-    if (!cvvdp_thread_pool_is_active(pool)) {
-        cvvdp_rgb_to_xyz(frame, frame + count, frame + 2 * count, count);
-        return;
-    }
-
-    CvvdpColorTransformTaskData task = {
-        .x = frame,
-        .y = frame + count,
-        .z = frame + 2 * count,
-    };
-    cvvdp_parallel_for(pool, count, 2048, cvvdp_rgb_to_xyz_task, &task);
-}
-
-void cvvdp_xyz_to_dkl(float *const x,
-                      float *const y,
-                      float* const z,
-                      const int count)
-{
-    CvvdpColorTransformTaskData task = {
-        .x = x,
-        .y = y,
-        .z = z,
-    };
-    cvvdp_xyz_to_dkl_impl(&task, 0, count);
-}
-
-static void cvvdp_xyz_to_dkl_interleaved(CvvdpThreadPool* const pool,
-                                         float* const frame,
-                                         const int count)
-{
-    if (!cvvdp_thread_pool_is_active(pool)) {
-        cvvdp_xyz_to_dkl(frame, frame + count, frame + 2 * count, count);
-        return;
-    }
-
-    CvvdpColorTransformTaskData task = {
-        .x = frame,
-        .y = frame + count,
-        .z = frame + 2 * count,
-    };
-    cvvdp_parallel_for(pool, count, 2048, cvvdp_xyz_to_dkl_task, &task);
-}
-
-void cvvdp_apply_display_model(float* const plane,
-                               const int count,
-                               const Display* display,
-                               const bool is_hdr)
-{
-    CvvdpApplyDisplayTaskData task = {
-        .plane = plane,
-        .display = display,
-        .is_hdr = is_hdr,
-    };
-    cvvdp_apply_display_impl(&task, 0, count);
-}
-
-static void cvvdp_apply_display_model_interleaved(CvvdpThreadPool* const pool,
-                                                  float* const frame,
-                                                  const int count,
-                                                  const Display *const display,
-                                                  const bool is_hdr)
-{
-    if (!cvvdp_thread_pool_is_active(pool)) {
-        cvvdp_apply_display_model(frame, count, display, is_hdr);
-        cvvdp_apply_display_model(frame + count, count, display, is_hdr);
-        cvvdp_apply_display_model(frame + 2 * count, count, display, is_hdr);
-        return;
-    }
-
-    CvvdpApplyDisplayTaskData tasks[3] = {
-        {.plane = frame, .display = display, .is_hdr = is_hdr},
-        {.plane = frame + count, .display = display, .is_hdr = is_hdr},
-        {.plane = frame + 2 * count, .display = display, .is_hdr = is_hdr},
-    };
-    for (int plane = 0; plane < 3; plane++)
-        cvvdp_parallel_for(pool, count, 2048, cvvdp_apply_display_task,
-                           &tasks[plane]);
-}
-
-FcvvdpError cvvdp_load_image(const FcvvdpImage* const img,
-                             float* const frame)
-{
-    if (!img || !img->data || !frame) return CVVDP_ERROR_NULL_POINTER;
-
-    const int w = img->width, h = img->height;
-    const size_t plane_size = (size_t)w * h;
-    int stride = img->stride;
-    if (stride == 0)
-        switch (img->format) {
-            case CVVDP_PIXEL_FORMAT_RGB_FLOAT:
-                stride = w * 3 * sizeof(float);
-                break;
-            case CVVDP_PIXEL_FORMAT_RGB_UINT8:
-                stride = w * 3 * sizeof(uint8_t);
-                break;
-            case CVVDP_PIXEL_FORMAT_RGB_UINT16:
-                stride = w * 3 * sizeof(uint16_t);
-                break;
-        }
-
-    float* const r_plane = frame;
-    float* const g_plane = frame + plane_size;
-    float* const b_plane = frame + 2 * plane_size;
-
-    float r, g, b;
-    for (int y = 0; y < h; y++) {
-        const int stride_mul = y * stride;
-        const int y_w = y * w;
-        for (int x = 0; x < w; x++) {
-            const int idx = y_w + x;
-            switch (img->format) {
-                case CVVDP_PIXEL_FORMAT_RGB_FLOAT: {
-                    const float* const row =
-                        (const float*)((const uint8_t*)img->data + stride_mul);
-                    r = row[x * 3 + 0];
-                    g = row[x * 3 + 1];
-                    b = row[x * 3 + 2];
-                    break;
-                }
-                case CVVDP_PIXEL_FORMAT_RGB_UINT8: {
-                    const uint8_t* const row =
-                        (const uint8_t*)img->data + stride_mul;
-                    r = srgb_to_linear(row[x * 3 + 0] / 255.0f);
-                    g = srgb_to_linear(row[x * 3 + 1] / 255.0f);
-                    b = srgb_to_linear(row[x * 3 + 2] / 255.0f);
-                    break;
-                }
-                case CVVDP_PIXEL_FORMAT_RGB_UINT16: {
-                    const uint16_t* const row =
-                        (const uint16_t*)((const uint8_t*)img->data
-                                          + stride_mul);
-                    r = srgb_to_linear(row[x * 3 + 0] / 65535.0f);
-                    g = srgb_to_linear(row[x * 3 + 1] / 65535.0f);
-                    b = srgb_to_linear(row[x * 3 + 2] / 65535.0f);
-                    break;
-                }
-                default: return CVVDP_ERROR_INVALID_FORMAT;
-            }
-            r_plane[idx] = r;
-            g_plane[idx] = g;
-            b_plane[idx] = b;
-        }
-    }
-
-    return CVVDP_OK;
-}
-
-static void cvvdp_compute_temporal_channels(CvvdpThreadPool* const pool,
-                                            TemporalRingBuf* const ring,
-                                            float* const Y_sus,
-                                            float* const RG_sus,
-                                            float* const YV_sus,
-                                            float* const Y_trans)
-{
-    const int w = ring->width, h = ring->height;
-    const size_t plane_size = (size_t)w * h;
-
-    if (ring->num_frames == 1) { // 1 frame, no tf
-        const float* const frame = cvvdp_temporal_ring_get_frame(ring, 0);
-        memcpy(Y_sus, frame, plane_size * sizeof(float));
-        memcpy(RG_sus, frame + plane_size, plane_size * sizeof(float));
-        memcpy(YV_sus, frame + 2 * plane_size, plane_size * sizeof(float));
-        memset(Y_trans, 0, plane_size * sizeof(float));
-        return;
-    }
-
-    CvvdpTemporalChannelsTaskData task = {
-        .ring = ring,
-        .Y_sus = Y_sus,
-        .RG_sus = RG_sus,
-        .YV_sus = YV_sus,
-        .Y_trans = Y_trans,
-        .plane_size = plane_size,
-    };
-
-    if (!cvvdp_thread_pool_is_active(pool)) {
-        cvvdp_compute_temporal_channels_impl(&task, 0, (int)plane_size);
-        return;
-    }
-
-    cvvdp_parallel_for(pool, (int)plane_size, 2048,
-                       cvvdp_compute_temporal_channels_task, &task);
-}
-
-static void cvvdp_gauss_pyr_reduce(CvvdpThreadPool* const pool,
-                                   const float* const src,
-                                   float* const dst,
-                                   const int src_w,
-                                   const int src_h)
-{
-    CvvdpReduceTaskData task = {
-        .src = src,
-        .dst = dst,
-        .src_w = src_w,
-        .src_h = src_h,
-    };
-
-    if (!cvvdp_thread_pool_is_active(pool) || src_w * src_h < 16384) {
-        const int dst_h = (src_h + 1) >> 1;
-        cvvdp_gauss_pyr_reduce_impl(&task, 0, dst_h);
-        return;
-    }
-
-    cvvdp_parallel_for(pool, (src_h + 1) >> 1, 4,
-                       cvvdp_gauss_pyr_reduce_task, &task);
-}
-
-static int cvvdp_reflect(int x, const int size) {
-    if (size == 1) return 0;
-    while (x < 0 || x >= size) {
-        if (x < 0) x = -x - 1;
-        if (x >= size) x = 2 * size - x - 2;
-    }
-    return x;
-}
-
-static float cvvdp_reduce_border(const float* src, int w, int h,
-                                int x, int y) {
-    float value = 0;
-    for (int dx = -2; dx <= 2; dx++)
-        for (int dy = -2; dy <= 2; dy++)
-            value += GAUSS_PYR_KERNEL[dx + 2] * GAUSS_PYR_KERNEL[dy + 2] *
-                src[cvvdp_reflect(y * 2 + dy, h) * w +
-                    cvvdp_reflect(x * 2 + dx, w)];
-    return value;
-}
-
-static void cvvdp_expand_border(const float* original, const float* reduced,
-                               float* dst, float* border, int w, int h) {
-    const int sw = (w + 1) / 2, sh = (h + 1) / 2;
+static void cvvdp_compute_expand_border(const float* const original, float* const border, const int w, const int h) {
+    const int sw = (w + 1) >> 1, sh = (h + 1) >> 1;
     for (int x = -1; x <= sw; x++) {
-        border[x + 1] = cvvdp_reduce_border(original, w, h, x, -1);
-        border[sw + 3 + x] = cvvdp_reduce_border(original, w, h, x, sh);
+        border[x + 1] = cvvdp_reduce_border_px(original, w, h, x, -1);
+        border[sw + 3 + x] = cvvdp_reduce_border_px(original, w, h, x, sh);
     }
     for (int y = 0; y < sh; y++) {
-        border[2 * (sw + 2) + y * 2] =
-            cvvdp_reduce_border(original, w, h, -1, y);
-        border[2 * (sw + 2) + y * 2 + 1] =
-            cvvdp_reduce_border(original, w, h, sw, y);
+        border[2 * (sw + 2) + y * 2]     = cvvdp_reduce_border_px(original, w, h, -1, y);
+        border[2 * (sw + 2) + y * 2 + 1] = cvvdp_reduce_border_px(original, w, h, sw, y);
     }
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++) {
-            if (y > 0 && y < h - 2 && x > 0 && x < w - 2) {
-                x = w - 3;
-                continue;
-            }
-            float value = 0;
-            for (int dx = -2 + x % 2; dx <= 2; dx += 2)
-                for (int dy = -2 + y % 2; dy <= 2; dy += 2) {
-                    const int sx = (x + dx) / 2, sy = (y + dy) / 2;
-                    float v;
-                    if (sy < 0) v = border[sx + 1];
-                    else if (sy >= sh) v = border[sw + 3 + sx];
-                    else if (sx < 0 || sx >= sw)
-                        v = border[2 * (sw + 2) + sy * 2 + (sx >= sw)];
-                    else v = reduced[sy * sw + sx];
-                    value += 4 * GAUSS_PYR_KERNEL[dx + 2] *
-                        GAUSS_PYR_KERNEL[dy + 2] * v;
-                }
-            dst[y * w + x] = value;
+}
+
+static void cvvdp_reduce_border_px_l0(const cvvdp_ring_t* const ref, const cvvdp_ring_t* const del,
+                                      const int w, const int h, const int x, const int y,
+                                      float* const out_ref, float* const out_dst)
+{
+    float vr = 0.0f, vd = 0.0f;
+    for (int dy = -2; dy <= 2; dy++) {
+        const size_t roff = (size_t)cvvdp_reflect(y * 2 + dy, h) * w;
+        float rs = 0.0f, ds = 0.0f;
+        for (int dx = -2; dx <= 2; dx++) {
+            const float wx = GAUSS_PYR_KERNEL[dx + 2];
+            const int rx = cvvdp_reflect(x * 2 + dx, w);
+            const float rv = (float)ref[roff + rx];
+            rs += wx * rv; ds += wx * (rv + (float)del[roff + rx]);
         }
-}
-
-static void cvvdp_gauss_pyr_expand(CvvdpThreadPool* const pool,
-                                   const float* const src,
-                                   const float* const original,
-                                   float* const border,
-                                   float* const dst,
-                                   const int dst_w,
-                                   const int dst_h)
-{
-    CvvdpExpandTaskData task = {
-        .src = src,
-        .dst = dst,
-        .dst_w = dst_w,
-        .dst_h = dst_h,
-    };
-
-    if (!cvvdp_thread_pool_is_active(pool) || dst_w * dst_h < 16384) {
-        cvvdp_gauss_pyr_expand_impl(&task, 0, dst_h);
-        cvvdp_expand_border(original, src, dst, border, dst_w, dst_h);
-        return;
+        vr += GAUSS_PYR_KERNEL[dy + 2] * rs;
+        vd += GAUSS_PYR_KERNEL[dy + 2] * ds;
     }
-
-    cvvdp_parallel_for(pool, dst_h, 4, cvvdp_gauss_pyr_expand_task, &task);
-    cvvdp_expand_border(original, src, dst, border, dst_w, dst_h);
+    *out_ref = vr; *out_dst = vd;
 }
 
-static int cvvdp_get_band_frequencies(const int width,
-                                      const int height,
-                                      const float ppd,
-                                      float* const out_freqs)
+static void cvvdp_compute_expand_border_l0(const cvvdp_ring_t* const ref, const cvvdp_ring_t* const del,
+                                           float* const border_ref, float* const border_dst, const int w, const int h)
 {
-    const float min_freq = 0.2f;
-    const int max_level_res =
-        (int)log2f((float)imin(width, height)) - 1;
-    const int max_level_ppd =
-        (int)ceilf(-log2f(2.0f * min_freq / 0.3228f / ppd)) + 3;
-    const int max_level =
-        imax(1, imin(max_level_res,
-            imin(max_level_ppd, CVVDP_MAX_LEVELS)));
+    const int sw = (w + 1) >> 1, sh = (h + 1) >> 1;
+    const float w0 = GAUSS_PYR_KERNEL[0], w1 = GAUSS_PYR_KERNEL[1], w2 = GAUSS_PYR_KERNEL[2];
+    const int tb_y[2] = { -1, sh };
+    for (int side = 0; side < 2; side++) {
+        float* const br = border_ref + side * (sw + 2), *const bd = border_dst + side * (sw + 2);
+        const cvvdp_ring_t* rr[5], *dr[5];
+        for (int k = 0; k < 5; k++) {
+            const size_t ro = (size_t)cvvdp_reflect(tb_y[side] * 2 + k - 2, h) * w;
+            rr[k] = ref + ro; dr[k] = del + ro;
+        }
+        for (int x = -1; x <= sw; x++) {
+            const int sx = x * 2;
+            if (sx >= 2 && sx + 2 < w) {
+                float vr = 0.0f, vd = 0.0f;
+                for (int k = 0; k < 5; k++) {
+                    const cvvdp_ring_t* const r = rr[k] + sx, *const d = dr[k] + sx;
+                    vr += GAUSS_PYR_KERNEL[k] * (w2 * (float)r[0] + w1 * ((float)r[-1] + (float)r[1]) + w0 * ((float)r[-2] + (float)r[2]));
+                    vd += GAUSS_PYR_KERNEL[k] * (w2 * (float)d[0] + w1 * ((float)d[-1] + (float)d[1]) + w0 * ((float)d[-2] + (float)d[2]));
+                }
+                br[x + 1] = vr; bd[x + 1] = vr + vd;
+            } else {
+                cvvdp_reduce_border_px_l0(ref, del, w, h, x, tb_y[side], &br[x + 1], &bd[x + 1]);
+            }
+        }
+    }
+    for (int y = 0; y < sh; y++) {
+        cvvdp_reduce_border_px_l0(ref, del, w, h, -1, y, &border_ref[2 * (sw + 2) + y * 2], &border_dst[2 * (sw + 2) + y * 2]);
+        cvvdp_reduce_border_px_l0(ref, del, w, h, sw, y, &border_ref[2 * (sw + 2) + y * 2 + 1], &border_dst[2 * (sw + 2) + y * 2 + 1]);
+    }
+}
 
+static int cvvdp_get_band_frequencies(const int w, const int h, const float ppd, float* const out_freqs) {
+    const int max_res = (int)log2f((float)imin(w, h)) - 1;
+    const int max_ppd = (int)ceilf(-log2f(0.4f / 0.3228f / ppd)) + 3;
+    const int max_level = imax(1, imin(max_res, imin(max_ppd, CVVDP_MAX_LEVELS)));
     out_freqs[0] = 0.5f * ppd;
-    const float ppd_const = 0.3228f * 0.5f * ppd;
-    for (int i = 1; i < max_level; i++)
-        out_freqs[i] = ppd_const / (float)(1 << (i - 1));
-
+    for (int i = 1; i < max_level; i++) out_freqs[i] = 0.3228f * 0.5f * ppd / (float)(1 << (i - 1));
     return max_level;
 }
 
-FcvvdpError cvvdp_csf_init(Csf* const csf,
-                           const int width,
-                           const int height,
-                           const float ppd)
-{
+static FcvvdpError cvvdp_csf_init(Csf* const csf, const int width, const int height, const float ppd) {
     float freqs[CVVDP_MAX_LEVELS];
     csf->num_bands = cvvdp_get_band_frequencies(width, height, ppd, freqs);
-
-    csf->log_S_LUT = cvvdp_alloc_float(csf->num_bands * 4 * CVVDP_LUT_SIZE);
-    if (!csf->log_S_LUT) return CVVDP_ERROR_OUT_OF_MEMORY;
-
-    for (int band = 0; band < csf->num_bands; band++) {
-        const float log_freq = log10f(freqs[band]);
-
-        int rho_idx = 0;
-        for (int i = 1; i < CVVDP_LUT_SIZE; i++) {
-            if (LOG10_RHO[i] > log_freq) {
-                rho_idx = i - 1;
-                break;
-            }
-            rho_idx = i;
-        }
-        rho_idx = imin(rho_idx, 30);
-
-        const float slope = (log_freq - LOG10_RHO[rho_idx]) /
-            (LOG10_RHO[rho_idx + 1] - LOG10_RHO[rho_idx]);
-
-        for (int ch = 0; ch < 4; ch++)
-            for (int l = 0; l < CVVDP_LUT_SIZE; l++) {
-                const float y0 = D2LUT[ch][l][rho_idx];
-                const float y1 = D2LUT[ch][l][rho_idx + 1];
-                const float log_S = y0 + (y1 - y0) * slope;
-                csf->log_S_LUT[(band * 4 + ch) * CVVDP_LUT_SIZE + l] = log_S;
-            }
+    csf->log_S_LUT = cvvdp_alloc_float((size_t)csf->num_bands * 4 * CVVDP_LUT_SIZE);
+    csf->S_fine_LUT = cvvdp_alloc_float((size_t)csf->num_bands * (CVVDP_CSF_FINE_SIZE + 1) * 4);
+    if (!csf->log_S_LUT || !csf->S_fine_LUT) {
+        free(csf->log_S_LUT); free(csf->S_fine_LUT);
+        csf->log_S_LUT = csf->S_fine_LUT = NULL;
+        return CVVDP_ERROR_OUT_OF_MEMORY;
     }
+    const float span = LOG10_L_BKG[31] - LOG10_L_BKG[0], ch_gain[4] = { 1.0f, 1.45f, 1.0f, 1.0f };
+    csf->log2_scale = (float)CVVDP_CSF_FINE_SIZE * 0.3010299956639812f / span;
+    csf->log2_bias  = -(float)CVVDP_CSF_FINE_SIZE * LOG10_L_BKG[0] / span;
 
+    for (int b = 0; b < csf->num_bands; b++) {
+        const float lf = log10f(freqs[b]);
+        int ri = 0;
+        for (int i = 1; i < CVVDP_LUT_SIZE && LOG10_RHO[i] <= lf; i++) ri = i;
+        ri = imin(ri, 30);
+        const float slope = (lf - LOG10_RHO[ri]) / (LOG10_RHO[ri + 1] - LOG10_RHO[ri]);
+        for (int ch = 0; ch < 4; ch++)
+            for (int l = 0; l < CVVDP_LUT_SIZE; l++)
+                csf->log_S_LUT[(b * 4 + ch) * CVVDP_LUT_SIZE + l] = D2LUT[ch][l][ri] + (D2LUT[ch][l][ri + 1] - D2LUT[ch][l][ri]) * slope;
+        float* const fine = csf->S_fine_LUT + (size_t)b * (CVVDP_CSF_FINE_SIZE + 1) * 4;
+        for (int k = 0; k <= CVVDP_CSF_FINE_SIZE; k++) {
+            const float f31 = (float)k * (31.0f / (float)CVVDP_CSF_FINE_SIZE);
+            const int i0 = iclip((int)f31, 0, 30);
+            const float a = fclip(f31 - (float)i0, 0.0f, 1.0f);
+            for (int ch = 0; ch < 4; ch++) {
+                const float* const lut = csf->log_S_LUT + (b * 4 + ch) * CVVDP_LUT_SIZE;
+                fine[k * 4 + ch] = powf(10.0f, lut[i0] * (1.0f - a) + lut[i0 + 1] * a + CVVDP_SENSITIVITY_CORRECTION / 20.0f) * ch_gain[ch];
+            }
+        }
+    }
     return CVVDP_OK;
 }
 
 static void cvvdp_csf_destroy(Csf* const csf) {
-    if (csf->log_S_LUT) {
-        free(csf->log_S_LUT);
-        csf->log_S_LUT = NULL;
+    free(csf->log_S_LUT); free(csf->S_fine_LUT);
+    csf->log_S_LUT = csf->S_fine_LUT = NULL;
+}
+
+static float cvvdp_csf_sensitivity(const Csf* const csf, const float L_bkg, const int band, const int ch) {
+    float frac = 31.0f * (log10f(L_bkg) - LOG10_L_BKG[0]) / (LOG10_L_BKG[31] - LOG10_L_BKG[0]);
+    const int i0 = iclip((int)frac, 0, 30);
+    frac = fclip(frac - (float)i0, 0.0f, 1.0f);
+    const float* const lut = csf->log_S_LUT + (band * 4 + ch) * CVVDP_LUT_SIZE;
+    return powf(10.0f, lut[i0] * (1.0f - frac) + lut[i0 + 1] * frac + CVVDP_SENSITIVITY_CORRECTION / 20.0f);
+}
+
+static float cvvdp_to_jod(const float q) {
+    return (q > 0.1f) ? (10.0f - CVVDP_JOD_A * powf(q, CVVDP_JOD_EXP))
+                      : (10.0f - CVVDP_JOD_A * powf(0.1f, CVVDP_JOD_EXP - 1.0f) * q);
+}
+
+/* -- Task wrappers -- */
+
+static void cvvdp_ingest_task(void* user_data, int start, int end, int worker_id) {
+    g_cvvdp_dispatch->ingest_rows((const CvvdpIngestTaskData*)user_data, start, end, worker_id);
+}
+
+static void cvvdp_temporal_plane_task(void* user_data, int start, int end, int worker_id) {
+    g_cvvdp_dispatch->temporal_plane_chunk((const CvvdpTemporalPlaneTaskData*)user_data, start, end, worker_id);
+}
+
+typedef struct CvvdpBatchReduceBorderTaskData {
+    CvvdpReduceTaskData slots[8];
+    float* borders[8];
+    float* const* worker_scratch;
+    int num_slots;
+    int rows_per_slot;
+} CvvdpBatchReduceBorderTaskData;
+
+static void cvvdp_batch_reduce_border_task(void* user_data, int start, int end, int worker_id) {
+    const CvvdpBatchReduceBorderTaskData* const b = (const CvvdpBatchReduceBorderTaskData*)user_data;
+    const int rps = b->rows_per_slot;
+    const int reduce_total = b->num_slots * rps;
+    float* const scratch = b->worker_scratch[worker_id];
+
+    int cur = start;
+    while (cur < end && cur < reduce_total) {
+        const int s = cur / rps;
+        const int s_row = cur - s * rps;
+        const int s_end = imin(imin(end, reduce_total) - s * rps, rps);
+        g_cvvdp_dispatch->gauss_pyr_reduce_rows(&b->slots[s], s_row, s_end, scratch);
+        cur = s * rps + s_end;
+    }
+    while (cur < end) {
+        const int s = cur - reduce_total;
+        cvvdp_compute_expand_border(b->slots[s].src, b->borders[s],
+                                    b->slots[s].src_w, b->slots[s].src_h);
+        cur++;
     }
 }
 
-static float cvvdp_csf_sensitivity(const Csf* const csf,
-                                   const float L_bkg_val,
-                                   const int band,
-                                   const int channel)
-{
-    float frac = 31.0f * (log10f(L_bkg_val) - LOG10_L_BKG[0]) /
-        (LOG10_L_BKG[31] - LOG10_L_BKG[0]);
-
-    const int i_min = iclip((int)frac, 0, 30);
-    const int i_max = i_min + 1;
-    frac = fclip(frac - (float)i_min, 0.0f, 1.0f);
-
-    const float* const lut =
-        csf->log_S_LUT + (band * 4 + channel) * CVVDP_LUT_SIZE;
-    const float log_S = lut[i_min] * (1.0f - frac) + lut[i_max] *
-        frac + CVVDP_SENSITIVITY_CORRECTION / 20.0f;
-
-    return powf(10.0f, log_S);
-}
-
-static float cvvdp_to_jod(const float quality) {
-    if (quality > 0.1f)
-        return 10.0f - CVVDP_JOD_A * powf(quality, CVVDP_JOD_EXP);
-    else {
-        const float jod_a_p = CVVDP_JOD_A * powf(0.1f, CVVDP_JOD_EXP - 1.0f);
-        return 10.0f - jod_a_p * quality;
+static void cvvdp_level_score_task(void* user_data, int start, int end, int worker_id) {
+    const CvvdpLevelScoreTaskData* const d = (const CvvdpLevelScoreTaskData*)user_data;
+    const int tx_cnt = d->tiles_x;
+    for (int tid = start; tid < end; tid++) {
+        const int ty = tid / tx_cnt;
+        const int tx = tid - ty * tx_cnt;
+        const int x0 = tx * d->tile_w;
+        const int x1 = imin(x0 + d->tile_w, d->width);
+        const int y0 = ty * d->tile_h;
+        const int y1 = imin(y0 + d->tile_h, d->height);
+        g_cvvdp_dispatch->level_score_tile(d, x0, x1, y0, y1, worker_id);
     }
 }
 
-static float cvvdp_compute_norm(CvvdpThreadPool* const pool,
-                                const float* const data,
-                                const int count,
-                                const int power)
-{
-    const int participant_count = pool ? pool->worker_count + 1 : 1;
-    if (!pool || participant_count == 1 || count < 8192) {
-        double sum = 0.0;
-        if (power == 2) {
-            for (int i = 0; i < count; i++) {
-                const double v = data[i];
-                sum += v * v;
-            }
-        } else {
-            for (int i = 0; i < count; i++)
-                sum += pow(fabs((double)data[i]), power);
-        }
-        return (float)pow(sum / count, 1.0 / power);
-    }
+#define CVVDP_LARGE_LEVEL_THRESHOLD 16384
 
-    double partials[CVVDP_MAX_THREADS] = {0};
-    CvvdpNormTaskData task = {
-        .data = data,
-        .partials = partials,
-        .count = count,
-        .participant_count = participant_count,
-        .power = power,
-    };
-    cvvdp_parallel_for(pool, participant_count, 1, cvvdp_norm_task, &task);
-
-    double sum = 0.0;
-    for (int i = 0; i < participant_count; i++)
-        sum += partials[i];
-    return (float)pow(sum / count, 1.0 / power);
-}
-
-static FcvvdpError cvvdp_process_pyramid_threaded(FcvvdpCtx* const c,
-                                                  float* const ref_channels[4],
-                                                  float* const dst_channels[4],
-                                                  double* const out_score)
-{
-    const int w = c->width, h = c->height;
-    const int num_levels = c->num_bands;
+static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_reduced) {
+    const int num_levels = c->csf.num_bands;
     CvvdpThreadPool* const pool = c->thread_pool;
+    const int nch = c->ring_ref.num_frames > 1 ? 4 : 3, num_slots = nch * 2;
+    const int participant_count = pool ? pool->worker_count + 1 : 1;
 
-    size_t total_size = 0;
-    int widths[CVVDP_MAX_LEVELS], heights[CVVDP_MAX_LEVELS];
-    int tw = w, th = h;
-    for (int lev = 0; lev < num_levels; lev++) {
-        widths[lev] = tw;
-        heights[lev] = th;
-        total_size += (size_t)tw * th;
-        tw = (tw + 1) / 2;
-        th = (th + 1) / 2;
-    }
+    const float* cur_ref[4] = {0}, *cur_dst[4] = {0};
+    float* next_ref[4] = { c->pyr_scratch_a[0], c->pyr_scratch_a[1], c->pyr_scratch_a[2], c->pyr_scratch_a[3] };
+    float* next_dst[4] = { c->pyr_scratch_a[4], c->pyr_scratch_a[5], c->pyr_scratch_a[6], c->pyr_scratch_a[7] };
+    float* alt_ref[4]  = { c->pyr_scratch_b[0], c->pyr_scratch_b[1], c->pyr_scratch_b[2], c->pyr_scratch_b[3] };
+    float* alt_dst[4]  = { c->pyr_scratch_b[4], c->pyr_scratch_b[5], c->pyr_scratch_b[6], c->pyr_scratch_b[7] };
 
-    float* (*ref_pyr)[4] = c->pyr_ref;
-    float* (*dst_pyr)[4] = c->pyr_dst;
-    float** const L_bkg_pyr = c->pyr_L_bkg;
-    float** const dst_L_bkg_pyr = c->pyr_dst_L_bkg;
-    float* const temp = c->pyr_temp;
-    float* const reduced = c->pyr_reduced;
-    float* const expanded = c->pyr_expanded;
-    FcvvdpError err = CVVDP_OK;
-
-    float* buf_a = temp;
-    float* buf_b = reduced;
-
-    for (int ch = 0; ch < 4; ch++) {
-        if (ch == 3 && (c->num_frames == 0 || c->fps <= 0)) {
-            for (int lev = 0; lev < num_levels; lev++) {
-                const size_t bytes =
-                    (size_t)widths[lev] * heights[lev] * sizeof(float);
-                memset(ref_pyr[lev][ch], 0, bytes);
-                memset(dst_pyr[lev][ch], 0, bytes);
-            }
-            continue;
-        }
-        memcpy(buf_a, ref_channels[ch], (size_t)w * h * sizeof(float));
-        int cw = w, ch_h = h;
-        for (int lev = 0; lev < num_levels; lev++) {
-            const size_t lev_size = (size_t)widths[lev] * heights[lev];
-            if (lev < num_levels - 1) {
-                cvvdp_gauss_pyr_reduce(pool, buf_a, buf_b, cw, ch_h);
-                cvvdp_gauss_pyr_expand(pool, buf_b, buf_a,
-                    c->pyr_tmp_blur, expanded, cw, ch_h);
-                if (!ch) {
-                    CvvdpContrastTaskData task = {
-                        .src = buf_a,
-                        .expanded = expanded,
-                        .L_bkg = L_bkg_pyr[lev],
-                        .dst = ref_pyr[lev][ch],
-                        .contrast_scale = lev == 0 ? 1.0f : 2.0f,
-                    };
-                    cvvdp_parallel_for(pool, (int)lev_size, 2048,
-                                       cvvdp_luma_contrast_task, &task);
-                } else {
-                    CvvdpContrastTaskData task = {
-                        .src = buf_a,
-                        .expanded = expanded,
-                        .L_bkg = L_bkg_pyr[lev],
-                        .dst = ref_pyr[lev][ch],
-                        .contrast_scale = lev == 0 ? 1.0f : 2.0f,
-                    };
-                    cvvdp_parallel_for(pool, (int)lev_size, 2048,
-                                       cvvdp_contrast_task, &task);
-                }
-                float* const t = buf_a;
-                buf_a = buf_b;
-                buf_b = t;
-                cw = (cw + 1) / 2;
-                ch_h = (ch_h + 1) / 2;
-            } else {
-                if (!ch) {
-                    double mean = 0.0;
-                    for (size_t i = 0; i < lev_size; i++)
-                        mean += buf_a[i];
-                    mean /= (double)lev_size;
-                    L_bkg_pyr[lev][0] = fmaxf(0.01f, (float)mean);
-                }
-                CvvdpNormalizeTaskData task = {
-                    .src = buf_a,
-                    .dst = ref_pyr[lev][ch],
-                    .denom = fmaxf(0.01f, L_bkg_pyr[lev][0]),
-                };
-                cvvdp_parallel_for(pool, (int)lev_size, 1024,
-                                   cvvdp_normalize_task, &task);
-            }
-        }
-
-        buf_a = temp;
-        buf_b = reduced;
-        memcpy(buf_a, dst_channels[ch], (size_t)w * h * sizeof(float));
-        cw = w; ch_h = h;
-        for (int lev = 0; lev < num_levels; lev++) {
-            const size_t lev_size = (size_t)widths[lev] * heights[lev];
-            if (lev < num_levels - 1) {
-                cvvdp_gauss_pyr_reduce(pool, buf_a, buf_b, cw, ch_h);
-                cvvdp_gauss_pyr_expand(pool, buf_b, buf_a,
-                    c->pyr_tmp_blur, expanded, cw, ch_h);
-                CvvdpContrastTaskData task = {
-                    .src = buf_a,
-                    .expanded = expanded,
-                    .L_bkg = dst_L_bkg_pyr[lev],
-                    .dst = dst_pyr[lev][ch],
-                    .contrast_scale = lev == 0 ? 1.0f : 2.0f,
-                };
-                cvvdp_parallel_for(pool, (int)lev_size, 2048,
-                                   ch ? cvvdp_contrast_task :
-                                       cvvdp_luma_contrast_task, &task);
-                float* const t = buf_a;
-                buf_a = buf_b;
-                buf_b = t;
-                cw = (cw + 1) / 2;
-                ch_h = (ch_h + 1) / 2;
-            } else {
-                if (!ch) {
-                    double mean = 0.0;
-                    for (size_t i = 0; i < lev_size; i++)
-                        mean += buf_a[i];
-                    dst_L_bkg_pyr[lev][0] =
-                        fmaxf(0.01f, (float)(mean / (double)lev_size));
-                }
-                CvvdpNormalizeTaskData task = {
-                    .src = buf_a,
-                    .dst = dst_pyr[lev][ch],
-                    .denom = fmaxf(0.01f, dst_L_bkg_pyr[lev][0]),
-                };
-                cvvdp_parallel_for(pool, (int)lev_size, 1024,
-                                   cvvdp_normalize_task, &task);
-            }
-        }
-    }
-
-    const int blur_sigma = 3;
-    const int blur_radius = CVVDP_GAUSSIAN_SIZE;
-    const float ch_gain[4] = {1.0f, 1.45f, 1.0f, 1.0f};
     double total_score = 0.0;
-    float blur_kernel_sum = 0.0f;
-    float blur_kernel[17];
-    for (int i = 0; i < 17; i++) {
-        const int d = i - 8;
-        blur_kernel[i] = expf((float)(-d * d /
-            (2 * blur_sigma * blur_sigma)));
-        blur_kernel_sum += blur_kernel[i];
-    }
-    for (int i = 0; i < 17; i++)
-        blur_kernel[i] /= blur_kernel_sum;
+    int cw = c->width, ch_h = c->height;
 
     for (int lev = 0; lev < num_levels; lev++) {
-        const size_t lev_size = (size_t)widths[lev] * heights[lev];
-        CvvdpThreadPool* const level_pool = lev_size < 16384 ? NULL : pool;
-        const int lev_w = widths[lev], lev_h = heights[lev];
-        const int is_baseband = (lev == num_levels - 1);
+        const size_t lev_size = (size_t)cw * ch_h;
+        const bool is_baseband = (lev == num_levels - 1);
+        const bool is_large = (pool != NULL && lev_size >= CVVDP_LARGE_LEVEL_THRESHOLD);
+        const double inv_n = 1.0 / (double)lev_size;
 
         if (!is_baseband) {
-            float* ref_level[4] = {
-                ref_pyr[lev][0], ref_pyr[lev][1], ref_pyr[lev][2], ref_pyr[lev][3]
-            };
-            float* dst_level[4] = {
-                dst_pyr[lev][0], dst_pyr[lev][1], dst_pyr[lev][2], dst_pyr[lev][3]
-            };
-            CvvdpCsfWeightTaskData csf_task = {
-                .csf = &c->csf,
-                .L_bkg = L_bkg_pyr[lev],
-                .ref_level = ref_level,
-                .dst_level = dst_level,
-                .lev = lev,
-                .lev_size = lev_size,
-                .ch_gain = ch_gain,
-            };
-            cvvdp_parallel_for(level_pool, (int)lev_size, 2048,
-                               cvvdp_csf_weight_task, &csf_task);
-
-            float** const min_abs = c->pyr_min_abs;
-            float** const blurred_min_abs = c->pyr_blurred_min_abs;
-            float* const tmp_blur = c->pyr_tmp_blur;
-            for (int ch = 0; ch < 4; ch++) {
-                CvvdpMinAbsTaskData min_task = {
-                    .ref = ref_pyr[lev][ch],
-                    .dst = dst_pyr[lev][ch],
-                    .out = min_abs[ch],
-                };
-                cvvdp_parallel_for(level_pool, (int)lev_size, 2048,
-                                   cvvdp_min_abs_task, &min_task);
-
-                CvvdpBlurTaskData blur_h = {
-                    .src = min_abs[ch],
-                    .dst = tmp_blur,
-                    .width = lev_w,
-                    .height = lev_h,
-                    .kernel = blur_kernel,
-                    .radius = blur_radius,
-                };
-                CvvdpBlurTaskData blur_v = {
-                    .src = tmp_blur,
-                    .dst = blurred_min_abs[ch],
-                    .width = lev_w,
-                    .height = lev_h,
-                    .kernel = blur_kernel,
-                    .radius = blur_radius,
-                };
-                cvvdp_parallel_for(level_pool, lev_h, 2,
-                                   cvvdp_blur_horizontal_task, &blur_h);
-                cvvdp_parallel_for(level_pool, lev_h, 2,
-                                   cvvdp_blur_vertical_task, &blur_v);
-            }
-
-            float* const d = c->pyr_d;
-
-            CvvdpMaskedDiffTaskData mask_task = {
-                .blurred_min_abs = blurred_min_abs,
-                .ref_level = ref_level,
-                .dst_level = dst_level,
-                .d = d,
-                .lev_size = lev_size,
-                .max_v = powf(10.0f, CVVDP_D_MAX),
-                .pow_mask_c = powf(10.0f, CVVDP_MASK_C),
-            };
-            cvvdp_parallel_for(level_pool, (int)lev_size, 1024,
-                               cvvdp_masked_diff_task, &mask_task);
-
-            for (int ch = 0; ch < 4; ch++) {
-                const float norm = cvvdp_compute_norm(
-                    level_pool, d + ch * lev_size, (int)lev_size, 2);
-                total_score += powf(norm, 4.0f);
-            }
-        } else {
-            float* const d = c->pyr_d;
-            const float* ref_level[4] = {
-                ref_pyr[lev][0], ref_pyr[lev][1], ref_pyr[lev][2], ref_pyr[lev][3]
-            };
-            const float* dst_level[4] = {
-                dst_pyr[lev][0], dst_pyr[lev][1], dst_pyr[lev][2], dst_pyr[lev][3]
-            };
-            CvvdpBasebandDiffTaskData base_task = {
-                .ref_level = ref_level,
-                .dst_level = dst_level,
-                .d = d,
-                .lev_size = lev_size,
-                .sensitivity = {
-                    cvvdp_csf_sensitivity(&c->csf, L_bkg_pyr[lev][0], lev, 0),
-                    cvvdp_csf_sensitivity(&c->csf, L_bkg_pyr[lev][0], lev, 1),
-                    cvvdp_csf_sensitivity(&c->csf, L_bkg_pyr[lev][0], lev, 2),
-                    cvvdp_csf_sensitivity(&c->csf, L_bkg_pyr[lev][0], lev, 3),
-                },
-            };
-            cvvdp_parallel_for(level_pool, (int)(lev_size * 4), 2048,
-                               cvvdp_baseband_diff_task, &base_task);
-            for (int ch = 0; ch < 4; ch++) {
-                const float norm =
-                    cvvdp_compute_norm(level_pool, d + ch * lev_size,
-                                       (int)lev_size, 2);
-                total_score += powf(norm, 4.0f);
-            }
-        }
-    }
-
-    *out_score = pow(total_score, 0.25);
-
-    return err;
-}
-
-static FcvvdpError cvvdp_process_pyramid_serial(FcvvdpCtx* const c,
-                                                float* const ref_channels[4],
-                                                float* const dst_channels[4],
-                                                double* const out_score)
-{
-    const int w = c->width, h = c->height;
-    const int num_levels = c->num_bands;
-
-    size_t total_size = 0;
-    int widths[CVVDP_MAX_LEVELS], heights[CVVDP_MAX_LEVELS];
-    int tw = w, th = h;
-    for (int lev = 0; lev < num_levels; lev++) {
-        widths[lev] = tw;
-        heights[lev] = th;
-        total_size += (size_t)tw * th;
-        tw = (tw + 1) / 2;
-        th = (th + 1) / 2;
-    }
-
-    float* (*ref_pyr)[4] = c->pyr_ref;
-    float* (*dst_pyr)[4] = c->pyr_dst;
-    float** const L_bkg_pyr = c->pyr_L_bkg;
-    float** const dst_L_bkg_pyr = c->pyr_dst_L_bkg;
-    float* const temp = c->pyr_temp;
-    float* const reduced = c->pyr_reduced;
-    float* const expanded = c->pyr_expanded;
-
-    float* buf_a = temp;
-    float* buf_b = reduced;
-
-    for (int ch = 0; ch < 4; ch++) {
-        if (ch == 3 && (c->num_frames == 0 || c->fps <= 0)) {
-            for (int lev = 0; lev < num_levels; lev++) {
-                const size_t bytes =
-                    (size_t)widths[lev] * heights[lev] * sizeof(float);
-                memset(ref_pyr[lev][ch], 0, bytes);
-                memset(dst_pyr[lev][ch], 0, bytes);
-            }
-            continue;
-        }
-        memcpy(buf_a, ref_channels[ch], (size_t)w * h * sizeof(float));
-        int cw = w, ch_h = h;
-        for (int lev = 0; lev < num_levels; lev++) {
-            const size_t lev_size = (size_t)widths[lev] * heights[lev];
-            if (lev < num_levels - 1) {
-                cvvdp_gauss_pyr_reduce(NULL, buf_a, buf_b, cw, ch_h);
-                cvvdp_gauss_pyr_expand(NULL, buf_b, buf_a,
-                    c->pyr_tmp_blur, expanded, cw, ch_h);
-                if (!ch) {
-                    CvvdpContrastTaskData task = {
-                        .src = buf_a,
-                        .expanded = expanded,
-                        .L_bkg = L_bkg_pyr[lev],
-                        .dst = ref_pyr[lev][ch],
-                        .contrast_scale = lev == 0 ? 1.0f : 2.0f,
-                    };
-                    cvvdp_luma_contrast_impl(&task, 0, (int)lev_size);
-                } else {
-                    CvvdpContrastTaskData task = {
-                        .src = buf_a,
-                        .expanded = expanded,
-                        .L_bkg = L_bkg_pyr[lev],
-                        .dst = ref_pyr[lev][ch],
-                        .contrast_scale = lev == 0 ? 1.0f : 2.0f,
-                    };
-                    cvvdp_contrast_impl(&task, 0, (int)lev_size);
-                }
-                float* const t = buf_a;
-                buf_a = buf_b;
-                buf_b = t;
-                cw = (cw + 1) / 2;
-                ch_h = (ch_h + 1) / 2;
-            } else {
-                if (!ch) {
-                    double mean = 0.0;
-                    for (size_t i = 0; i < lev_size; i++)
-                        mean += buf_a[i];
-                    mean /= (double)lev_size;
-                    L_bkg_pyr[lev][0] = fmaxf(0.01f, (float)mean);
-                }
-                const float denom = fmaxf(0.01f, L_bkg_pyr[lev][0]);
-                CvvdpNormalizeTaskData task = {
-                    .src = buf_a,
-                    .dst = ref_pyr[lev][ch],
-                    .denom = denom,
-                };
-                cvvdp_normalize_impl(&task, 0, (int)lev_size);
-            }
-        }
-
-        buf_a = temp;
-        buf_b = reduced;
-        memcpy(buf_a, dst_channels[ch], (size_t)w * h * sizeof(float));
-        cw = w;
-        ch_h = h;
-        for (int lev = 0; lev < num_levels; lev++) {
-            const size_t lev_size = (size_t)widths[lev] * heights[lev];
-            if (lev < num_levels - 1) {
-                cvvdp_gauss_pyr_reduce(NULL, buf_a, buf_b, cw, ch_h);
-                cvvdp_gauss_pyr_expand(NULL, buf_b, buf_a,
-                    c->pyr_tmp_blur, expanded, cw, ch_h);
-                CvvdpContrastTaskData task = {
-                    .src = buf_a,
-                    .expanded = expanded,
-                    .L_bkg = dst_L_bkg_pyr[lev],
-                    .dst = dst_pyr[lev][ch],
-                    .contrast_scale = lev == 0 ? 1.0f : 2.0f,
-                };
-                if (ch) cvvdp_contrast_impl(&task, 0, (int)lev_size);
-                else cvvdp_luma_contrast_impl(&task, 0, (int)lev_size);
-                float* const t = buf_a;
-                buf_a = buf_b;
-                buf_b = t;
-                cw = (cw + 1) / 2;
-                ch_h = (ch_h + 1) / 2;
-            } else {
-                if (!ch) {
-                    double mean = 0.0;
-                    for (size_t i = 0; i < lev_size; i++)
-                        mean += buf_a[i];
-                    dst_L_bkg_pyr[lev][0] =
-                        fmaxf(0.01f, (float)(mean / (double)lev_size));
-                }
-                const float denom = fmaxf(0.01f, dst_L_bkg_pyr[lev][0]);
-                CvvdpNormalizeTaskData task = {
-                    .src = buf_a,
-                    .dst = dst_pyr[lev][ch],
-                    .denom = denom,
-                };
-                cvvdp_normalize_impl(&task, 0, (int)lev_size);
-            }
-        }
-    }
-
-    const int blur_sigma = 3;
-    const int blur_radius = CVVDP_GAUSSIAN_SIZE;
-    const float ch_gain[4] = {1.0f, 1.45f, 1.0f, 1.0f};
-    double total_score = 0.0;
-    float blur_kernel_sum = 0.0f;
-    float blur_kernel[17];
-    for (int i = 0; i < 17; i++) {
-        const int d = i - 8;
-        blur_kernel[i] = expf((float)(-d * d /
-            (2 * blur_sigma * blur_sigma)));
-        blur_kernel_sum += blur_kernel[i];
-    }
-    for (int i = 0; i < 17; i++)
-        blur_kernel[i] /= blur_kernel_sum;
-
-    for (int lev = 0; lev < num_levels; lev++) {
-        const size_t lev_size = (size_t)widths[lev] * heights[lev];
-        const int lev_w = widths[lev], lev_h = heights[lev];
-        const int is_baseband = (lev == num_levels - 1);
-
-        if (!is_baseband) {
-            float* ref_level[4] = {
-                ref_pyr[lev][0], ref_pyr[lev][1], ref_pyr[lev][2], ref_pyr[lev][3]
-            };
-            float* dst_level[4] = {
-                dst_pyr[lev][0], dst_pyr[lev][1], dst_pyr[lev][2], dst_pyr[lev][3]
-            };
-            CvvdpCsfWeightTaskData csf_task = {
-                .csf = &c->csf,
-                .L_bkg = L_bkg_pyr[lev],
-                .ref_level = ref_level,
-                .dst_level = dst_level,
-                .lev = lev,
-                .lev_size = lev_size,
-                .ch_gain = ch_gain,
-            };
-            cvvdp_csf_weight_task(&csf_task, 0, (int)lev_size);
-
-            float** const min_abs = c->pyr_min_abs;
-            float** const blurred_min_abs = c->pyr_blurred_min_abs;
-            float* const tmp_blur = c->pyr_tmp_blur;
-            for (int ch = 0; ch < 4; ch++) {
-                CvvdpMinAbsTaskData min_task = {
-                    .ref = ref_pyr[lev][ch],
-                    .dst = dst_pyr[lev][ch],
-                    .out = min_abs[ch],
-                };
-                cvvdp_min_abs_impl(&min_task, 0, (int)lev_size);
-
-                CvvdpBlurTaskData blur_h = {
-                    .src = min_abs[ch],
-                    .dst = tmp_blur,
-                    .width = lev_w,
-                    .height = lev_h,
-                    .kernel = blur_kernel,
-                    .radius = blur_radius,
-                };
-                CvvdpBlurTaskData blur_v = {
-                    .src = tmp_blur,
-                    .dst = blurred_min_abs[ch],
-                    .width = lev_w,
-                    .height = lev_h,
-                    .kernel = blur_kernel,
-                    .radius = blur_radius,
-                };
-                cvvdp_blur_horizontal_impl(&blur_h, 0, lev_h);
-                cvvdp_blur_vertical_impl(&blur_v, 0, lev_h);
-            }
-
-            float* const d = c->pyr_d;
-
-            const float max_v = powf(10.0f, CVVDP_D_MAX);
-            const float pow_mask_c = powf(10.0f, CVVDP_MASK_C);
-
-            for (size_t i = 0; i < lev_size; i++) {
-                float cm[4];
-                for (int ch = 0; ch < 4; ch++)
-                    cm[ch] = powf(pow_mask_c * blurred_min_abs[ch][i],
-                                  CVVDP_MASK_Q[ch]);
-                for (int ch = 0; ch < 4; ch++) {
-                    const float mask =
-                        cm[0] * powf(2.0f, CVVDP_XCM_WEIGHTS[0 + ch]) +
-                        cm[1] * powf(2.0f, CVVDP_XCM_WEIGHTS[4 + ch]) +
-                        cm[2] * powf(2.0f, CVVDP_XCM_WEIGHTS[8 + ch]) +
-                        cm[3] * powf(2.0f, CVVDP_XCM_WEIGHTS[12 + ch]);
-
-                    const float diff =
-                        fabsf(ref_pyr[lev][ch][i] - dst_pyr[lev][ch][i]);
-                    const float du = powf(diff, CVVDP_MASK_P) / (1.0f + mask);
-                    const float d_val = max_v * du / (max_v + du);
-
-                    float weight = 1.0f;
-                    switch (ch) {
-                        case 1:
-                        case 2:
-                            weight = CVVDP_CH_CHROM_W;
-                            break;
-                        case 3:
-                            weight = CVVDP_CH_TRANS_W;
-                            break;
+            const int sh = (ch_h + 1) >> 1;
+            if (lev == 0 && l0_already_reduced) {
+                for (int ch = 0; ch < nch; ch++)
+                    cvvdp_compute_expand_border_l0(c->L0_ref[ch], c->L0_del[ch], c->pyr_border[ch], c->pyr_border[4 + ch], cw, ch_h);
+            } else if (lev == 0) {
+                // Long filters use the scalar path. Level two is not live yet.
+                float* tmp_r = alt_ref[0], *tmp_d = alt_dst[0];
+                for (int ch = 0; ch < nch; ch++) {
+                    for (size_t i = 0; i < lev_size; i++) {
+                        tmp_r[i] = (float)c->L0_ref[ch][i];
+                        tmp_d[i] = tmp_r[i] + (float)c->L0_del[ch][i];
                     }
+                    CvvdpReduceTaskData rr = { tmp_r, next_ref[ch], cw, ch_h }, rd = { tmp_d, next_dst[ch], cw, ch_h };
+                    g_cvvdp_dispatch->gauss_pyr_reduce_rows(&rr, 0, sh, c->worker_scratch[0]);
+                    g_cvvdp_dispatch->gauss_pyr_reduce_rows(&rd, 0, sh, c->worker_scratch[0]);
+                    cvvdp_compute_expand_border(tmp_r, c->pyr_border[ch], cw, ch_h);
+                    cvvdp_compute_expand_border(tmp_d, c->pyr_border[4 + ch], cw, ch_h);
+                }
+            } else {
+                CvvdpBatchReduceBorderTaskData br = { .worker_scratch = c->worker_scratch, .num_slots = num_slots, .rows_per_slot = sh };
+                for (int ch = 0; ch < nch; ch++) {
+                    br.slots[ch] = (CvvdpReduceTaskData){ cur_ref[ch], next_ref[ch], cw, ch_h };
+                    br.borders[ch] = c->pyr_border[ch];
+                    br.slots[nch + ch] = (CvvdpReduceTaskData){ cur_dst[ch], next_dst[ch], cw, ch_h };
+                    br.borders[nch + ch] = c->pyr_border[4 + ch];
+                }
+                if (is_large) cvvdp_parallel_for(pool, num_slots * sh + num_slots, 8, cvvdp_batch_reduce_border_task, &br);
+                else          cvvdp_batch_reduce_border_task(&br, 0, num_slots * sh + num_slots, 0);
+            }
 
-                    d[ch * lev_size + i] = d_val * weight;
+            CvvdpPartialSq partials[CVVDP_MAX_THREADS];
+            const int pcnt = is_large ? participant_count : 1;
+            memset(partials, 0, (size_t)pcnt * sizeof(CvvdpPartialSq));
+
+            int tile_w = imin(cw, CVVDP_TILE_W), tiles_x = (cw + tile_w - 1) / tile_w;
+            int tile_h = ch_h, tiles_y = 1;
+            if (is_large) {
+                const int target_tiles = participant_count * 3, max_ty = imax(1, ch_h / 64);
+                const int min_tx = (target_tiles + max_ty - 1) / max_ty;
+                if (min_tx > tiles_x) {
+                    tiles_x = imin(min_tx, imax(1, cw / 256));
+                    tile_w = imin(CVVDP_TILE_W, ((cw + tiles_x - 1) / tiles_x + 1) & ~1);
+                    tiles_x = (cw + tile_w - 1) / tile_w;
+                }
+                const int target_ty = imax(1, (target_tiles + tiles_x - 1) / tiles_x);
+                tile_h = (imax(32, (ch_h + target_ty - 1) / target_ty) + 1) & ~1;
+                tiles_y = (ch_h + tile_h - 1) / tile_h;
+            }
+
+            CvvdpLevelScoreTaskData ls = {
+                .S_fine_LUT = c->csf.S_fine_LUT + (size_t)lev * (CVVDP_CSF_FINE_SIZE + 1) * 4,
+                .log2_scale = c->csf.log2_scale, .log2_bias = c->csf.log2_bias,
+                .contrast_scale = lev == 0 ? 1.0f : 2.0f,
+                .width = cw, .height = ch_h, .num_channels = nch,
+                .tile_w = tile_w, .tile_h = tile_h, .tiles_x = tiles_x,
+                .src_is_l0_pair = (lev == 0), .partials = partials, .worker_scratch = c->worker_scratch,
+            };
+            for (int ch = 0; ch < nch; ch++) {
+                ls.src_ref[ch] = cur_ref[ch]; ls.src_dst[ch] = cur_dst[ch];
+                ls.src_ref_l0[ch] = c->L0_ref[ch]; ls.src_del_l0[ch] = c->L0_del[ch];
+                ls.red_ref[ch] = next_ref[ch]; ls.red_dst[ch] = next_dst[ch];
+                ls.border_ref[ch] = c->pyr_border[ch]; ls.border_dst[ch] = c->pyr_border[4 + ch];
+            }
+
+            if (is_large && tiles_x * tiles_y > 1)
+                cvvdp_parallel_for(pool, tiles_x * tiles_y, 1, cvvdp_level_score_task, &ls);
+            else
+                for (int tx = 0; tx < tiles_x; tx++)
+                    g_cvvdp_dispatch->level_score_tile(&ls, tx * tile_w, imin((tx + 1) * tile_w, cw), 0, ch_h, 0);
+
+            for (int ch = 0; ch < nch; ch++) {
+                double sum = 0.0;
+                for (int t = 0; t < pcnt; t++) sum += partials[t].sum[ch];
+                const double m = sum * inv_n;
+                total_score += m * m;
+            }
+            for (int ch = 0; ch < nch; ch++) {
+                cur_ref[ch] = next_ref[ch]; cur_dst[ch] = next_dst[ch];
+                float* tr = next_ref[ch]; next_ref[ch] = alt_ref[ch]; alt_ref[ch] = tr;
+                float* td = next_dst[ch]; next_dst[ch] = alt_dst[ch]; alt_dst[ch] = td;
+            }
+            cw = (cw + 1) >> 1; ch_h = (ch_h + 1) >> 1;
+        } else {
+            if (lev == 0) {
+                for (int ch = 0; ch < nch; ch++) {
+                    for (size_t i = 0; i < lev_size; i++) {
+                        next_ref[ch][i] = (float)c->L0_ref[ch][i];
+                        next_dst[ch][i] = next_ref[ch][i] + (float)c->L0_del[ch][i];
+                    }
+                    cur_ref[ch] = next_ref[ch]; cur_dst[ch] = next_dst[ch];
                 }
             }
-
-            for (int ch = 0; ch < 4; ch++) {
-                const float norm =
-                    cvvdp_compute_norm(NULL, d + ch * lev_size, (int)lev_size, 2);
-                total_score += powf(norm, 4.0f);
-            }
-        } else {
-            float* const d = c->pyr_d;
-
-            const float* ref_level[4] = {
-                ref_pyr[lev][0], ref_pyr[lev][1], ref_pyr[lev][2], ref_pyr[lev][3]
-            };
-            const float* dst_level[4] = {
-                dst_pyr[lev][0], dst_pyr[lev][1], dst_pyr[lev][2], dst_pyr[lev][3]
-            };
-            CvvdpBasebandDiffTaskData base_task = {
-                .ref_level = ref_level,
-                .dst_level = dst_level,
-                .d = d,
-                .lev_size = lev_size,
+            double ref_mean = 0.0, dst_mean = 0.0;
+            for (size_t i = 0; i < lev_size; i++) { ref_mean += cur_ref[0][i]; dst_mean += cur_dst[0][i]; }
+            const float ref_lb = fmaxf(0.01f, (float)(ref_mean * inv_n)), dst_lb = fmaxf(0.01f, (float)(dst_mean * inv_n));
+            CvvdpBasebandNormTaskData bt = {
+                .ref_level = { cur_ref[0], cur_ref[1], cur_ref[2], cur_ref[3] },
+                .dst_level = { cur_dst[0], cur_dst[1], cur_dst[2], cur_dst[3] },
+                .ref_denom = ref_lb, .dst_denom = dst_lb,
                 .sensitivity = {
-                    cvvdp_csf_sensitivity(&c->csf, L_bkg_pyr[lev][0], lev, 0),
-                    cvvdp_csf_sensitivity(&c->csf, L_bkg_pyr[lev][0], lev, 1),
-                    cvvdp_csf_sensitivity(&c->csf, L_bkg_pyr[lev][0], lev, 2),
-                    cvvdp_csf_sensitivity(&c->csf, L_bkg_pyr[lev][0], lev, 3),
+                    cvvdp_csf_sensitivity(&c->csf, ref_lb, lev, 0), cvvdp_csf_sensitivity(&c->csf, ref_lb, lev, 1),
+                    cvvdp_csf_sensitivity(&c->csf, ref_lb, lev, 2), cvvdp_csf_sensitivity(&c->csf, ref_lb, lev, 3),
                 },
+                .lev_size = (int)lev_size, .num_channels = nch,
             };
-            cvvdp_baseband_diff_impl(&base_task, 0, (int)(lev_size * 4));
-
-            for (int ch = 0; ch < 4; ch++) {
-                const float norm =
-                    cvvdp_compute_norm(NULL, d + ch * lev_size, (int)lev_size, 2);
-                total_score += powf(norm, 4.0f);
-            }
+            g_cvvdp_dispatch->baseband_norm(&bt);
+            for (int ch = 0; ch < nch; ch++) { const double m = bt.sum_sq[ch] * inv_n; total_score += m * m; }
         }
     }
-
-    *out_score = pow(total_score, 0.25);
-    return CVVDP_OK;
+    return pow(total_score, 0.25);
 }
 
-static FcvvdpError cvvdp_process_pyramid(FcvvdpCtx* const c,
-                                         float* const ref_channels[4],
-                                         float* const dst_channels[4],
-                                         double* const out_score)
-{
-    if (!cvvdp_thread_pool_is_active(c->thread_pool))
-        return cvvdp_process_pyramid_serial(c, ref_channels, dst_channels,
-                                            out_score);
-    return cvvdp_process_pyramid_threaded(c, ref_channels, dst_channels,
-                                          out_score);
-}
-
-FcvvdpError cvvdp_create(const int width,
-                         const int height,
-                         const float fps,
-                         const FcvvdpDisplayModel display_model,
-                         const unsigned threads,
-                         const FcvvdpDisplayParams* const custom_params,
-                         FcvvdpCtx** const out_c)
+FcvvdpError cvvdp_create(const int width, const int height, const float fps,
+                         const FcvvdpDisplayModel display_model, const unsigned threads,
+                         const FcvvdpDisplayParams* const custom_params, FcvvdpCtx** const out_c)
 {
     if (!out_c) return CVVDP_ERROR_NULL_POINTER;
     *out_c = NULL;
-    if (width <= 0 || height <= 0) return CVVDP_ERROR_INVALID_DIMENSIONS;
+    // Strip partition products, flattened baseband indices and SIMD tails use int.
+    if (width <= 0 || height <= 0 || width > INT_MAX / 32 || height > INT_MAX / 32 ||
+        width > (INT_MAX - 16) / height || (size_t)width * height > SIZE_MAX / (3 * sizeof(cvvdp_ring_t)))
+        return CVVDP_ERROR_INVALID_DIMENSIONS;
+    if (!finite_float(fps) || fps < 0 || fps > 16384) return CVVDP_ERROR_INVALID_FORMAT;
+    Display display;
+    if (!cvvdp_init_display(&display, display_model, custom_params)) return CVVDP_ERROR_INVALID_MODEL;
 
     pthread_once(&g_cvvdp_dispatch_once, cvvdp_init_dispatch_once);
+    pthread_once(&g_srgb_u8_once, cvvdp_init_srgb_u8_once);
 
     FcvvdpCtx* const c = (FcvvdpCtx*)calloc(1, sizeof(FcvvdpCtx));
     if (!c) return CVVDP_ERROR_OUT_OF_MEMORY;
+    c->width = width; c->height = height;
+    c->thread_pool = cvvdp_thread_pool_create(get_threadcnt(threads));
+    c->display = display;
 
-    c->width = width;
-    c->height = height;
-    c->fps = fps > 0 ? fps : 0;
-    c->num_frames = 0;
-    c->score_square_sum = 0.0;
-    c->thread_pool = cvvdp_thread_pool_create(
-        get_threadcnt(threads));
+    const float Y_peak = c->display.max_luminance, Y_black = c->display.black_level;
+    const float offset = Y_black + c->display.refl_level, exposure = c->display.exposure;
+    const float sdr_scale = Y_peak - Y_black, hdr_min = fmaxf(0.005f, Y_black), hdr_scale = 100.0f * exposure;
+    for (int i = 0; i < 256; i++)
+        c->disp_u8_lut[i] = c->display.is_hdr
+            ? (fmaxf(hdr_min, fminf(Y_peak, g_srgb_u8_lut[i] * hdr_scale)) + offset)
+            : (fclip(g_srgb_u8_lut[i] * exposure, 0.0f, 1.0f) * sdr_scale + offset);
 
-    cvvdp_init_display(&c->display, display_model, custom_params);
-
-    c->band_frequencies = cvvdp_alloc_float(CVVDP_MAX_LEVELS);
-    if (!c->band_frequencies) {
-        cvvdp_destroy(c);
-        return CVVDP_ERROR_OUT_OF_MEMORY;
-    }
-    c->num_bands = cvvdp_get_band_frequencies(width, height,
-                                                c->display.ppd,
-                                                c->band_frequencies);
-
-    FcvvdpError err = cvvdp_csf_init(&c->csf, width, height,
-                                     c->display.ppd);
-    if (err != CVVDP_OK) {
-        cvvdp_destroy(c);
-        return err;
-    }
-
-    err = cvvdp_temporal_ring_init(&c->ring_ref, width, height, fps);
-    if (err != CVVDP_OK) {
-        cvvdp_destroy(c);
-        return err;
-    }
-
-    err = cvvdp_temporal_ring_init(&c->ring_dis, width, height, fps);
-    if (err != CVVDP_OK) {
-        cvvdp_destroy(c);
-        return err;
-    }
+    FcvvdpError err;
+    if ((err = cvvdp_csf_init(&c->csf, width, height, c->display.ppd)) != CVVDP_OK) goto fail;
+    if ((err = cvvdp_temporal_ring_init(&c->ring_ref, width, height, fps)) != CVVDP_OK) goto fail;
+    if ((err = cvvdp_temporal_ring_init(&c->ring_dis, width, height, fps)) != CVVDP_OK) goto fail;
+    err = CVVDP_ERROR_OUT_OF_MEMORY;
 
     const size_t plane_size = (size_t)width * height;
-    c->Y_sustained = cvvdp_alloc_float(plane_size);
-    c->RG_sustained = cvvdp_alloc_float(plane_size);
-    c->YV_sustained = cvvdp_alloc_float(plane_size);
-    c->Y_transient = cvvdp_alloc_float(plane_size);
-    c->dst_Y_sustained = cvvdp_alloc_float(plane_size);
-    c->dst_RG_sustained = cvvdp_alloc_float(plane_size);
-    c->dst_YV_sustained = cvvdp_alloc_float(plane_size);
-    c->dst_Y_transient = cvvdp_alloc_float(plane_size);
-    c->work_buffer = cvvdp_alloc_float(plane_size * 3);
-
-    size_t total_size = 0;
-    int tw = width;
-    int th = height;
-    size_t max_level_size = plane_size;
-    for (int lev = 0; lev < c->num_bands; lev++) {
-        const size_t lev_size = (size_t)tw * th;
-        total_size += lev_size;
-        if (lev_size > max_level_size)
-            max_level_size = lev_size;
-        tw = (tw + 1) / 2;
-        th = (th + 1) / 2;
+    const int n_l0 = c->ring_ref.max_frames > 1 ? 4 : 3;
+    for (int ch = 0; ch < n_l0; ch++) {
+        c->L0_ref[ch] = (cvvdp_ring_t*)calloc(plane_size, sizeof(cvvdp_ring_t));
+        c->L0_del[ch] = (cvvdp_ring_t*)calloc(plane_size, sizeof(cvvdp_ring_t));
+        if (!c->L0_ref[ch] || !c->L0_del[ch]) goto fail;
     }
 
-    c->pyr_temp = cvvdp_alloc_float(plane_size);
-    c->pyr_reduced = cvvdp_alloc_float(total_size);
-    c->pyr_expanded = cvvdp_alloc_float(plane_size);
-    c->pyr_tmp_blur = cvvdp_alloc_float(
-        max_level_size + 2 * (width + height) + 8);
-    c->pyr_d = cvvdp_alloc_float(max_level_size * CVVDP_NUM_CHANNELS);
-
-    for (int ch = 0; ch < CVVDP_NUM_CHANNELS; ch++) {
-        c->pyr_min_abs[ch] = cvvdp_alloc_float(max_level_size);
-        c->pyr_blurred_min_abs[ch] = cvvdp_alloc_float(max_level_size);
+    const int w1 = (width + 1) >> 1, h1 = (height + 1) >> 1, w2 = (w1 + 1) >> 1, h2 = (h1 + 1) >> 1;
+    const size_t lev1_sz = (size_t)w1 * h1, lev2_sz = (size_t)w2 * h2, bsz = (size_t)(2 * (w1 + 2) + 2 * h1 + 8);
+    // Reserve all frame storage before either temporal ring can advance.
+    const bool long_filter = c->ring_ref.max_frames > CVVDP_MAX_TEMPORAL_TAPS;
+    for (int s = 0; s < 8; s++) {
+        c->pyr_scratch_a[s] = cvvdp_alloc_float(c->csf.num_bands == 1 ? plane_size : lev1_sz);
+        c->pyr_scratch_b[s] = cvvdp_alloc_float(long_filter && (s == 0 || s == 4) ? plane_size : lev2_sz);
+        c->pyr_border[s] = cvvdp_alloc_float(bsz);
+        if (!c->pyr_scratch_a[s] || !c->pyr_scratch_b[s] || !c->pyr_border[s]) goto fail;
     }
 
-    tw = width;
-    th = height;
-    for (int lev = 0; lev < c->num_bands; lev++) {
-        const size_t lev_size = (size_t)tw * th;
-        for (int ch = 0; ch < CVVDP_NUM_CHANNELS; ch++) {
-            c->pyr_ref[lev][ch] = cvvdp_alloc_float(lev_size);
-            c->pyr_dst[lev][ch] = cvvdp_alloc_float(lev_size);
-        }
-        c->pyr_L_bkg[lev] = cvvdp_alloc_float(lev_size);
-        c->pyr_dst_L_bkg[lev] = cvvdp_alloc_float(lev_size);
-        tw = (tw + 1) / 2;
-        th = (th + 1) / 2;
-    }
-
-    if (!c->Y_sustained || !c->RG_sustained || !c->YV_sustained ||
-        !c->Y_transient || !c->dst_Y_sustained || !c->dst_RG_sustained ||
-        !c->dst_YV_sustained || !c->dst_Y_transient || !c->work_buffer ||
-        !c->pyr_temp || !c->pyr_reduced || !c->pyr_expanded ||
-        !c->pyr_tmp_blur || !c->pyr_d)
-    {
-        cvvdp_destroy(c);
-        return CVVDP_ERROR_OUT_OF_MEMORY;
-    }
-
-    for (int ch = 0; ch < CVVDP_NUM_CHANNELS; ch++) {
-        if (!c->pyr_min_abs[ch] || !c->pyr_blurred_min_abs[ch]) {
-            cvvdp_destroy(c);
-            return CVVDP_ERROR_OUT_OF_MEMORY;
-        }
-    }
-
-    for (int lev = 0; lev < c->num_bands; lev++) {
-        if (!c->pyr_L_bkg[lev] || !c->pyr_dst_L_bkg[lev]) {
-            cvvdp_destroy(c);
-            return CVVDP_ERROR_OUT_OF_MEMORY;
-        }
-        for (int ch = 0; ch < CVVDP_NUM_CHANNELS; ch++) {
-            if (!c->pyr_ref[lev][ch] || !c->pyr_dst[lev][ch]) {
-                cvvdp_destroy(c);
-                return CVVDP_ERROR_OUT_OF_MEMORY;
-            }
-        }
-    }
+    const int pcnt = c->thread_pool ? c->thread_pool->worker_count + 1 : 1;
+    const size_t tile_stride = cvvdp_tile_stride(imin(width, CVVDP_TILE_W) + 2 * CVVDP_GAUSSIAN_SIZE);
+    const size_t ts = CVVDP_TILE_ROWS * tile_stride, fs = (size_t)6 * (size_t)width + (size_t)30 * (size_t)w1 + 32;
+    c->worker_scratch_floats = ts > fs ? ts : fs;
+    for (int t = 0; t < pcnt; t++)
+        if (!(c->worker_scratch[t] = cvvdp_alloc_float(c->worker_scratch_floats))) goto fail;
 
     *out_c = c;
     return CVVDP_OK;
+fail:
+    cvvdp_destroy(c);
+    return err;
 }
 
 void cvvdp_destroy(FcvvdpCtx* const c) {
     if (!c) return;
-
     cvvdp_thread_pool_destroy(c->thread_pool);
     cvvdp_temporal_ring_destroy(&c->ring_ref);
     cvvdp_temporal_ring_destroy(&c->ring_dis);
     cvvdp_csf_destroy(&c->csf);
-
-    free(c->band_frequencies);
-    free(c->Y_sustained);
-    free(c->RG_sustained);
-    free(c->YV_sustained);
-    free(c->Y_transient);
-    free(c->dst_Y_sustained);
-    free(c->dst_RG_sustained);
-    free(c->dst_YV_sustained);
-    free(c->dst_Y_transient);
-    free(c->work_buffer);
-
-    free(c->pyr_temp);
-    free(c->pyr_reduced);
-    free(c->pyr_expanded);
-    free(c->pyr_tmp_blur);
-    free(c->pyr_d);
-
-    for (int ch = 0; ch < CVVDP_NUM_CHANNELS; ch++) {
-        free(c->pyr_min_abs[ch]);
-        free(c->pyr_blurred_min_abs[ch]);
-    }
-
-    for (int lev = 0; lev < c->num_bands; lev++) {
-        for (int ch = 0; ch < CVVDP_NUM_CHANNELS; ch++) {
-            free(c->pyr_ref[lev][ch]);
-            free(c->pyr_dst[lev][ch]);
-        }
-        free(c->pyr_L_bkg[lev]);
-        free(c->pyr_dst_L_bkg[lev]);
-    }
-
+    for (int ch = 0; ch < 4; ch++) { free(c->L0_ref[ch]); free(c->L0_del[ch]); }
+    for (int s = 0; s < 8; s++) { free(c->pyr_scratch_a[s]); free(c->pyr_scratch_b[s]); free(c->pyr_border[s]); }
+    for (int t = 0; t < CVVDP_MAX_THREADS; t++) free(c->worker_scratch[t]);
     free(c);
 }
 
 FcvvdpError cvvdp_reset(FcvvdpCtx* const c) {
-    if (!c)
-        return CVVDP_ERROR_NULL_POINTER;
-
-    c->num_frames = 0;
-    c->score_square_sum = 0.0;
+    if (!c) return CVVDP_ERROR_NULL_POINTER;
+    c->num_frames = 0; c->score_square_sum = 0.0;
     cvvdp_temporal_ring_reset(&c->ring_ref);
     cvvdp_temporal_ring_reset(&c->ring_dis);
-
     return CVVDP_OK;
 }
 
-FcvvdpError cvvdp_process_frame(FcvvdpCtx* const c,
-                                const FcvvdpImage* const reference,
-                                const FcvvdpImage* const distorted,
-                                FcvvdpResult* const result)
-{
-    if (!c || !reference || !distorted || !result)
-        return CVVDP_ERROR_NULL_POINTER;
+static int cvvdp_resolve_stride(const FcvvdpImage* const img, FcvvdpError* const err) {
+    int bytes;
+    switch (img->format) {
+        case CVVDP_PIXEL_FORMAT_RGB_FLOAT:  bytes = sizeof(float); break;
+        case CVVDP_PIXEL_FORMAT_RGB_UINT8:  bytes = 1; break;
+        case CVVDP_PIXEL_FORMAT_RGB_UINT16: bytes = sizeof(uint16_t); break;
+        default: *err = CVVDP_ERROR_INVALID_FORMAT; return 0;
+    }
+    const int row = img->width * 3 * bytes;
+    const int stride = img->stride ? img->stride : row;
+    if (stride < row || stride % bytes || (uintptr_t)img->data % bytes ||
+        (size_t)(img->height - 1) > (SIZE_MAX - row) / stride ||
+        (unsigned)img->colorspace > CVVDP_COLORSPACE_HLG)
+        *err = CVVDP_ERROR_INVALID_FORMAT;
+    return stride;
+}
 
+FcvvdpError cvvdp_process_frame(FcvvdpCtx* const c, const FcvvdpImage* const reference,
+                                const FcvvdpImage* const distorted, FcvvdpResult* const result)
+{
+    if (!c || !reference || !distorted || !result || !reference->data || !distorted->data)
+        return CVVDP_ERROR_NULL_POINTER;
+    if (c->num_frames == UINT64_MAX) return CVVDP_ERROR_INVALID_DIMENSIONS;
     if (reference->width != c->width || reference->height != c->height ||
         distorted->width != c->width || distorted->height != c->height)
-    {
         return CVVDP_ERROR_DIMENSION_MISMATCH;
+
+    FcvvdpError err = CVVDP_OK;
+    const int ref_stride = cvvdp_resolve_stride(reference, &err);
+    if (err != CVVDP_OK) return err;
+    const int dis_stride = cvvdp_resolve_stride(distorted, &err);
+    if (err != CVVDP_OK) return err;
+
+    if (reference->format == CVVDP_PIXEL_FORMAT_RGB_UINT16 || distorted->format == CVVDP_PIXEL_FORMAT_RGB_UINT16) {
+        pthread_once(&g_srgb_u16_once, cvvdp_init_srgb_u16_once);
     }
 
     const size_t plane_size = (size_t)c->width * c->height;
-    float* const frame = c->work_buffer;
+    const bool single_frame = (c->ring_ref.max_frames == 1);
+    const int h1 = (c->height + 1) >> 1, pcnt = c->thread_pool ? c->thread_pool->worker_count + 1 : 1;
+    bool l0_reduced = false;
 
-    FcvvdpError err = cvvdp_load_image(reference, frame);
-    if (err != CVVDP_OK) return err;
+    CvvdpIngestTaskData ingest = {
+        .img = { reference, distorted },
+        .dst_ref = { c->L0_ref[0], c->L0_ref[1], c->L0_ref[2] },
+        .dst_del = { c->L0_del[0], c->L0_del[1], c->L0_del[2] },
+        .worker_scratch = c->worker_scratch, .display = &c->display,
+        .disp_u8_lut = c->disp_u8_lut, .srgb_u8_lut = g_srgb_u8_lut, .srgb_u16_lut = g_srgb_u16_lut,
+        .width = c->width, .height = c->height, .stride = { ref_stride, dis_stride },
+        .num_strips = 1, .is_hdr = c->display.is_hdr, .write_to_ring = !single_frame,
+    };
 
-    const bool is_hdr = c->display.is_hdr;
-    cvvdp_apply_display_model_interleaved(c->thread_pool, frame,
-                                          (int)plane_size, &c->display,
-                                          is_hdr);
-    cvvdp_rgb_to_xyz_interleaved(c->thread_pool, frame, (int)plane_size);
-    cvvdp_xyz_to_dkl_interleaved(c->thread_pool, frame, (int)plane_size);
-    cvvdp_temporal_ring_push(&c->ring_ref, frame);
+    if (!single_frame) {
+        cvvdp_ring_t* const rs = cvvdp_temporal_ring_advance(&c->ring_ref);
+        cvvdp_ring_t* const ds = cvvdp_temporal_ring_advance(&c->ring_dis);
+        ingest.ring_y[0] = rs; ingest.ring_rg[0] = rs + plane_size; ingest.ring_yv[0] = rs + 2 * plane_size;
+        ingest.ring_y[1] = ds; ingest.ring_rg[1] = ds + plane_size; ingest.ring_yv[1] = ds + 2 * plane_size;
+        cvvdp_parallel_for(c->thread_pool, c->height, 8, cvvdp_ingest_task, &ingest);
+    } else if (c->csf.num_bands > 1) {
+        for (int ch = 0; ch < 3; ch++) { ingest.red_l1_ref[ch] = c->pyr_scratch_a[ch]; ingest.red_l1_dst[ch] = c->pyr_scratch_a[4 + ch]; }
+        if (c->thread_pool && plane_size >= CVVDP_LARGE_LEVEL_THRESHOLD) {
+            ingest.num_strips = imin(imax(1, h1 / 20), pcnt * 2);
+            cvvdp_parallel_for(c->thread_pool, ingest.num_strips, 1, cvvdp_ingest_task, &ingest);
+        } else {
+            cvvdp_ingest_task(&ingest, 0, 1, 0);
+        }
+        l0_reduced = true;
+    } else {
+        cvvdp_ingest_task(&ingest, 0, c->height, 0);
+    }
 
-    err = cvvdp_load_image(distorted, frame);
-    if (err != CVVDP_OK) return err;
+    if (!single_frame) {
+        const TemporalRingBuf* const rref = &c->ring_ref, *const rdis = &c->ring_dis;
+        const int fsize = rref->filter.size, unique = imin(rref->num_frames, fsize);
+        const bool first_frame = (rref->num_frames == 1);
 
-    cvvdp_apply_display_model_interleaved(c->thread_pool, frame,
-                                          (int)plane_size, &c->display,
-                                          is_hdr);
-    cvvdp_rgb_to_xyz_interleaved(c->thread_pool, frame, (int)plane_size);
-    cvvdp_xyz_to_dkl_interleaved(c->thread_pool, frame, (int)plane_size);
-    cvvdp_temporal_ring_push(&c->ring_dis, frame);
+        if (unique <= CVVDP_MAX_TEMPORAL_TAPS) {
+            CvvdpTemporalPlaneTaskData tt = {
+                .num_taps = unique, .compute_trans = !first_frame, .worker_scratch = c->worker_scratch,
+                .plane_size = plane_size, .width = c->width, .height = c->height, .strips_p0 = 1, .strips_p12 = 1,
+            };
+            if (first_frame) {
+                tt.frames_ref[0] = cvvdp_temporal_ring_get_frame(rref, 0);
+                tt.frames_del[0] = cvvdp_temporal_ring_get_frame(rdis, 0);
+                tt.w_y[0] = tt.w_rg[0] = tt.w_yv[0] = 1.0f; tt.w_yt[0] = 0.0f;
+            } else {
+                for (int k = 0; k < unique; k++) {
+                    tt.frames_ref[k] = cvvdp_temporal_ring_get_frame(rref, k);
+                    tt.frames_del[k] = cvvdp_temporal_ring_get_frame(rdis, k);
+                    tt.w_y[k] = rref->filter.kernel[0][k]; tt.w_rg[k] = rref->filter.kernel[1][k];
+                    tt.w_yv[k] = rref->filter.kernel[2][k]; tt.w_yt[k] = rref->filter.kernel[3][k];
+                }
+                for (int k = unique; k < fsize; k++) {
+                    tt.w_y[unique - 1] += rref->filter.kernel[0][k]; tt.w_rg[unique - 1] += rref->filter.kernel[1][k];
+                    tt.w_yv[unique - 1] += rref->filter.kernel[2][k]; tt.w_yt[unique - 1] += rref->filter.kernel[3][k];
+                }
+            }
+            for (int ch = 0; ch < 4; ch++) {
+                tt.out_ref[ch] = c->L0_ref[ch]; tt.out_del[ch] = c->L0_del[ch];
+                tt.red_l1_ref[ch] = (c->csf.num_bands > 1) ? c->pyr_scratch_a[ch] : NULL;
+                tt.red_l1_dst[ch] = (c->csf.num_bands > 1) ? c->pyr_scratch_a[4 + ch] : NULL;
+            }
+            if (c->csf.num_bands > 1) {
+                if (c->thread_pool && plane_size >= CVVDP_LARGE_LEVEL_THRESHOLD) {
+                    int s12 = imax(1, (pcnt * 3 + 3) / 4);
+                    const int s0 = imin(s12 * 2, imax(1, h1 / 24));
+                    s12 = imax(1, imin(s12, (s0 + 1) / 2));
+                    tt.strips_p0 = s0; tt.strips_p12 = s12;
+                    cvvdp_parallel_for(c->thread_pool, s0 + 2 * s12, 1, cvvdp_temporal_plane_task, &tt);
+                } else {
+                    cvvdp_temporal_plane_task(&tt, 0, 3, 0);
+                }
+                l0_reduced = true;
+            } else {
+                cvvdp_temporal_plane_task(&tt, 0, 1, 0);
+            }
+        } else {
+            for (size_t i = 0; i < plane_size; i++) {
+                float sr[4] = {0}, sd[4] = {0};
+                for (int k = 0; k < fsize; k++) {
+                    const cvvdp_ring_t* const fr = cvvdp_temporal_ring_get_frame(rref, k);
+                    const cvvdp_ring_t* const fd = cvvdp_temporal_ring_get_frame(rdis, k);
+                    for (int ch = 0; ch < 4; ch++) {
+                        const size_t po = (ch == 3 ? 0 : (size_t)ch * plane_size) + i;
+                        sr[ch] += (float)fr[po] * rref->filter.kernel[ch][k];
+                        sd[ch] += (float)fd[po] * rref->filter.kernel[ch][k];
+                    }
+                }
+                for (int ch = 0; ch < 4; ch++) { c->L0_ref[ch][i] = (cvvdp_ring_t)sr[ch]; c->L0_del[ch][i] = (cvvdp_ring_t)sd[ch]; }
+            }
+        }
+    }
 
-    cvvdp_compute_temporal_channels(c->thread_pool, &c->ring_ref,
-                                    c->Y_sustained, c->RG_sustained,
-                                    c->YV_sustained, c->Y_transient);
-    cvvdp_compute_temporal_channels(c->thread_pool, &c->ring_dis,
-                                    c->dst_Y_sustained, c->dst_RG_sustained,
-                                    c->dst_YV_sustained, c->dst_Y_transient);
-
-    float* const ref_channels[4] =
-        {c->Y_sustained, c->RG_sustained, c->YV_sustained, c->Y_transient};
-    float* const dst_channels[4] =
-        {c->dst_Y_sustained, c->dst_RG_sustained,
-         c->dst_YV_sustained, c->dst_Y_transient};
-
-    double current_score;
-    err = cvvdp_process_pyramid(c, ref_channels, dst_channels,
-                                &current_score);
-
-    if (err != CVVDP_OK) return err;
-
+    const double current_score = cvvdp_process_pyramid(c, l0_reduced);
     c->num_frames++;
     c->score_square_sum += pow(current_score, CVVDP_BETA_T);
-
-    double resQ;
-    if (c->num_frames == 1)
-        resQ = current_score * CVVDP_IMAGE_INT;
-    else
-        resQ = pow(c->score_square_sum /
-            (double)c->num_frames, 1.0 / CVVDP_BETA_T);
-
+    const double resQ = (c->num_frames == 1) ? (current_score * CVVDP_IMAGE_INT)
+                                             : pow(c->score_square_sum / (double)c->num_frames, 1.0 / CVVDP_BETA_T);
     result->quality = resQ;
     result->jod = cvvdp_to_jod((float)resQ);
-
     return CVVDP_OK;
 }
 
-FcvvdpError cvvdp_compare_images(const FcvvdpImage* const reference,
-                                 const FcvvdpImage* const distorted,
-                                 FcvvdpDisplayModel display_model,
-                                 const unsigned threads,
-                                 const FcvvdpDisplayParams* const custom_params,
-                                 FcvvdpResult* const result)
+FcvvdpError cvvdp_compare_images(const FcvvdpImage* const reference, const FcvvdpImage* const distorted,
+                                 FcvvdpDisplayModel display_model, const unsigned threads,
+                                 const FcvvdpDisplayParams* const custom_params, FcvvdpResult* const result)
 {
-    if (!reference || !distorted || !result) return CVVDP_ERROR_NULL_POINTER;
-
-    if (reference->width != distorted->width || reference->height != distorted->height)
-        return CVVDP_ERROR_DIMENSION_MISMATCH;
-
+    if (!reference || !distorted || !result || !reference->data || !distorted->data) return CVVDP_ERROR_NULL_POINTER;
+    if (reference->width != distorted->width || reference->height != distorted->height) return CVVDP_ERROR_DIMENSION_MISMATCH;
     FcvvdpCtx* c;
-    FcvvdpError err = cvvdp_create(reference->width, reference->height, 0,
-                                   display_model, threads, custom_params,
-                                   &c);
+    FcvvdpError err = cvvdp_create(reference->width, reference->height, 0, display_model, threads, custom_params, &c);
     if (err != CVVDP_OK) return err;
-
     err = cvvdp_process_frame(c, reference, distorted, result);
     cvvdp_destroy(c);
-
     return err;
 }

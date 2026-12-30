@@ -30,259 +30,203 @@
 
 #define CVVDP_MAX_LEVELS 14 // maximum pyramid levels
 #define CVVDP_LUT_SIZE 32 // CSF LUT size
+#define CVVDP_CSF_FINE_SIZE 512 // fine pre-exponentiated CSF LUT intervals
 #define CVVDP_GAUSSIAN_SIZE 8 // gaussian kernel size
 #define CVVDP_NUM_CHANNELS 4 // number of color channels
 #define CVVDP_MAX_THREADS 32 // max thread cnt
+#define CVVDP_MAX_TEMPORAL_TAPS 256 // max temporal filter taps in fast path
+
+/* Use native fp16 for temporal ring storage on aarch64 to halve DRAM traffic.
+ * ring_ref stores ref DKL; ring_dis stores delta = (dis - ref) DKL so tiny
+ * differences retain full 11-bit fp16 precision regardless of luminance scale. */
+#if defined(__aarch64__)
+typedef __fp16 cvvdp_ring_t;
+#define CVVDP_RING_FP16 1
+#else
+typedef float cvvdp_ring_t;
+#define CVVDP_RING_FP16 0
+#endif
 
 static const float GAUSS_PYR_KERNEL[5] = {
     0.25f - 0.4f/2.0f, 0.25f, 0.4f, 0.25f, 0.25f - 0.4f/2.0f
 };
 
-typedef void (*CvvdpTaskFn)(void* user_data, int start, int end);
+/* Precomputed combined RGB (linear display nits) -> DKL 3x3 matrix */
+static const float CVVDP_RGB_TO_DKL[9] = {
+    /* LUM */ 0.233125658569058f,  0.728879503581861f,  0.089025613918306f,
+    /* RG  */ 0.127622061711428f, -0.087073910669127f, -0.036775986901641f,
+    /* YV  */ -0.214779178867064f, -0.626295517617501f, 0.851567475592869f
+};
 
-// display model
+/* Precomputed max_v = 10^CVVDP_D_MAX and scaled cross-channel weights:
+ * CVVDP_XCM_SCALED[src][dst] = max_v * 2^CVVDP_XCM_WEIGHTS[src*4+dst] * (10^CVVDP_MASK_C)^CVVDP_MASK_Q[src] */
+#define CVVDP_MAX_V 366.6447430102f
+static const float CVVDP_XCM_SCALED[4][4] = {
+    {29.5779027477f, 0.5410365077f, 1.6906791284f, 8.8384304417f},
+    {10.9317608677f, 2.3439822430f, 0.2803397176f, 1.3084438703f},
+    {6.0768678237f,  0.2155837187f, 0.3019021764f, 0.2924224415f},
+    {0.0038519237f,  0.0111054806f, 0.0449331639f, 0.1204508420f},
+};
+
+/* Exact 4-weight representation of CVVDP's 17-tap blur kernel:
+ * d = -4..+4 -> w0, d = +-5 -> w1, d = +-6,+-7 -> w2, d = +-8 -> w3 */
+#define CVVDP_BLUR_W0 0.0963699915f
+#define CVVDP_BLUR_W1 0.0354525386f
+#define CVVDP_BLUR_W2 0.0130422601f
+#define CVVDP_BLUR_W3 0.0047979794f
+
+static const float CVVDP_BLUR_K17[17] = {
+    CVVDP_BLUR_W3, CVVDP_BLUR_W2, CVVDP_BLUR_W2, CVVDP_BLUR_W1,
+    CVVDP_BLUR_W0, CVVDP_BLUR_W0, CVVDP_BLUR_W0, CVVDP_BLUR_W0,
+    CVVDP_BLUR_W0, CVVDP_BLUR_W0, CVVDP_BLUR_W0, CVVDP_BLUR_W0,
+    CVVDP_BLUR_W0, CVVDP_BLUR_W1, CVVDP_BLUR_W2, CVVDP_BLUR_W2,
+    CVVDP_BLUR_W3
+};
+
+typedef void (*CvvdpTaskFn)(void* user_data, int start, int end, int worker_id);
+
 typedef struct Display {
-    unsigned resolution_width;
-    unsigned resolution_height;
-    float viewing_distance_meters;
-    float diagonal_size_inches;
-    float max_luminance;
-    float contrast;
-    float ambient_light;
-    float reflectivity;
-    float exposure;
+    unsigned resolution_width, resolution_height;
+    float viewing_distance_meters, diagonal_size_inches, max_luminance, contrast;
+    float ambient_light, reflectivity, exposure;
     bool is_hdr;
-
-    // computed: pixels per degree
-    float ppd;
-
-    // computed: black level
-    float black_level;
-
-    // computed: reflectivity level
-    float refl_level;
+    float ppd, black_level, refl_level;
 } Display;
 
-// temporal filter
 typedef struct TemporalFilter {
-    // convolution kernels for 4 channels
     float* kernel[4];
-    // kernel size
     int size;
 } TemporalFilter;
 
-// temporal ring buffer for frame storage
 typedef struct TemporalRingBuf {
-    int width, height;
-
-    // buffer for frames (3 planes per frame)
-    float* data;
-
-    // maximum number of frames that can be stored
-    int max_frames;
-
-    // current number of frames stored
-    int num_frames;
-
-    // index of most recent frame
-    int current_index;
-
-    // tf
+    int width, height, max_frames, num_frames, current_index;
+    cvvdp_ring_t* data;
     TemporalFilter filter;
 } TemporalRingBuf;
 
-// csf
 typedef struct Csf {
-    // sensitivity LUT: [num_bands * 4 channels * 32]
     float* log_S_LUT;
-
-    // number of bands
+    float* S_fine_LUT;
+    float log2_scale, log2_bias;
     int num_bands;
 } Csf;
 
-// thread pool
+struct CvvdpThreadPool;
+typedef struct CvvdpWorkerArg { struct CvvdpThreadPool* pool; int worker_id; } CvvdpWorkerArg;
+
 typedef struct CvvdpThreadPool {
-    int worker_count;
+    int worker_count, item_count, chunk_size;
     pthread_t threads[CVVDP_MAX_THREADS - 1];
+    CvvdpWorkerArg worker_args[CVVDP_MAX_THREADS - 1];
     pthread_mutex_t mutex;
-    pthread_cond_t work_cond;
-    pthread_cond_t done_cond;
+    pthread_cond_t work_cond, done_cond;
     CvvdpTaskFn task;
     void* task_data;
-    atomic_int next_index;
-    int item_count;
-    int chunk_size;
-    int generation;
-    int remaining;
-    bool stop;
+    _Alignas(64) atomic_int next_index;
+    _Alignas(64) atomic_int generation;
+    _Alignas(64) atomic_int remaining;
+    _Alignas(64) atomic_int sleeping_workers;
+    _Alignas(64) atomic_bool main_sleeping;
+    atomic_bool stop;
 } CvvdpThreadPool;
 
-// cvvdp context
 typedef struct FcvvdpCtx {
-    // configuration
     int width, height;
-    float fps;
+    uint64_t num_frames;
     Display display;
-
-    // state
-    TemporalRingBuf ring_ref;
-    TemporalRingBuf ring_dis;
+    TemporalRingBuf ring_ref, ring_dis;
     Csf csf;
-
-    // pyramid
-    int num_bands;
-    float* band_frequencies;
-
-    // score accum
-    int num_frames;
     double score_square_sum;
-
-    // work buffers
-    float* work_buffer;
-
-    // task-thread pool
     CvvdpThreadPool* thread_pool;
-
-    // temp channel buffers
-    float* Y_sustained;
-    float* RG_sustained;
-    float* YV_sustained;
-    float* Y_transient;
-    float* dst_Y_sustained;
-    float* dst_RG_sustained;
-    float* dst_YV_sustained;
-    float* dst_Y_transient;
-
-    // reusable pyramid scratch buffers
-    float* pyr_ref[CVVDP_MAX_LEVELS][CVVDP_NUM_CHANNELS];
-    float* pyr_dst[CVVDP_MAX_LEVELS][CVVDP_NUM_CHANNELS];
-    float* pyr_L_bkg[CVVDP_MAX_LEVELS];
-    float* pyr_dst_L_bkg[CVVDP_MAX_LEVELS];
-    float* pyr_temp;
-    float* pyr_reduced;
-    float* pyr_expanded;
-    float* pyr_min_abs[CVVDP_NUM_CHANNELS];
-    float* pyr_blurred_min_abs[CVVDP_NUM_CHANNELS];
-    float* pyr_tmp_blur;
-    float* pyr_d;
+    cvvdp_ring_t* L0_ref[4];
+    cvvdp_ring_t* L0_del[4];
+    float* pyr_scratch_a[8];
+    float* pyr_scratch_b[8];
+    float* pyr_border[8];
+    float* worker_scratch[CVVDP_MAX_THREADS];
+    size_t worker_scratch_floats;
+    float disp_u8_lut[256];
 } FcvvdpCtx;
 
-// -- task threading structs --
-
-typedef struct {
-    float* plane;
+typedef struct CvvdpIngestTaskData {
+    const FcvvdpImage* img[2];
+    cvvdp_ring_t* dst_ref[3];
+    cvvdp_ring_t* dst_del[3];
+    cvvdp_ring_t* ring_y[2];
+    cvvdp_ring_t* ring_rg[2];
+    cvvdp_ring_t* ring_yv[2];
+    float* red_l1_ref[3];
+    float* red_l1_dst[3];
+    float* const* worker_scratch;
     const Display* display;
-    bool is_hdr;
-} CvvdpApplyDisplayTaskData;
+    const float* disp_u8_lut, *srgb_u8_lut, *srgb_u16_lut;
+    int width, height, stride[2], num_strips;
+    bool is_hdr, write_to_ring;
+} CvvdpIngestTaskData;
 
-typedef struct {
-    float* x;
-    float* y;
-    float* z;
-} CvvdpColorTransformTaskData;
-
-typedef struct CvvdpTemporalChannelsTaskData {
-    const TemporalRingBuf* ring;
-    float* Y_sus;
-    float* RG_sus;
-    float* YV_sus;
-    float* Y_trans;
+typedef struct CvvdpTemporalPlaneTaskData {
+    const cvvdp_ring_t* frames_ref[CVVDP_MAX_TEMPORAL_TAPS];
+    const cvvdp_ring_t* frames_del[CVVDP_MAX_TEMPORAL_TAPS];
+    float w_y[CVVDP_MAX_TEMPORAL_TAPS], w_rg[CVVDP_MAX_TEMPORAL_TAPS];
+    float w_yv[CVVDP_MAX_TEMPORAL_TAPS], w_yt[CVVDP_MAX_TEMPORAL_TAPS];
+    cvvdp_ring_t* out_ref[4];
+    cvvdp_ring_t* out_del[4];
+    float* red_l1_ref[4];
+    float* red_l1_dst[4];
+    float* const* worker_scratch;
     size_t plane_size;
-} CvvdpTemporalChannelsTaskData;
+    int num_taps, width, height, strips_p0, strips_p12;
+    bool compute_trans;
+} CvvdpTemporalPlaneTaskData;
 
 typedef struct CvvdpReduceTaskData {
     const float* src;
     float* dst;
-    int src_w;
-    int src_h;
+    int src_w, src_h;
 } CvvdpReduceTaskData;
 
-typedef struct CvvdpExpandTaskData {
-    const float* src;
-    float* dst;
-    int dst_w;
-    int dst_h;
-} CvvdpExpandTaskData;
+typedef struct CvvdpPartialSq { _Alignas(64) double sum[4]; } CvvdpPartialSq;
 
-typedef struct CvvdpContrastTaskData {
-    const float* src;
-    const float* expanded;
-    float* L_bkg;
-    float* dst;
-    float contrast_scale;
-} CvvdpContrastTaskData;
+#define CVVDP_TILE_W 960
+#define CVVDP_BLUR_SLOTS 24
+#define CVVDP_DIFF_SLOTS 16
+// Per channel: six expansion rows, mask and two rings. Fixed: seven work rows and 4x4 outputs.
+#define CVVDP_TILE_ROWS (4 * (7 + CVVDP_BLUR_SLOTS + CVVDP_DIFF_SLOTS) + 7 + 16)
+_Static_assert(CVVDP_GAUSSIAN_SIZE == 8 && CVVDP_BLUR_SLOTS >= 21 && CVVDP_DIFF_SLOTS >= 13,
+               "four-row blur plus one extra row from paired expansion");
 
-typedef struct CvvdpNormalizeTaskData {
-    const float* src;
-    float* dst;
-    float denom;
-} CvvdpNormalizeTaskData;
+static inline int cvvdp_strip_boundary(int i, int rows, int strips) {
+    return (int)((int64_t)i * rows / strips);
+}
 
-typedef struct CvvdpCsfWeightTaskData {
-    const Csf* csf;
-    const float* L_bkg;
-    float* const* ref_level;
-    float* const* dst_level;
-    int lev;
-    size_t lev_size;
-    const float* ch_gain;
-} CvvdpCsfWeightTaskData;
+static inline int cvvdp_tile_stride(int width_with_halo) {
+    return (width_with_halo + 23) & ~7;
+}
 
-typedef struct CvvdpMinAbsTaskData {
-    const float* ref;
-    const float* dst;
-    float* out;
-} CvvdpMinAbsTaskData;
+typedef struct CvvdpLevelScoreTaskData {
+    const float* src_ref[4], *src_dst[4], *red_ref[4], *red_dst[4], *border_ref[4], *border_dst[4];
+    const cvvdp_ring_t* src_ref_l0[4], *src_del_l0[4];
+    const float* S_fine_LUT;
+    float log2_scale, log2_bias, contrast_scale;
+    int width, height, num_channels, tile_w, tile_h, tiles_x;
+    bool src_is_l0_pair;
+    CvvdpPartialSq* partials;
+    float* const* worker_scratch;
+} CvvdpLevelScoreTaskData;
 
-typedef struct CvvdpBlurTaskData {
-    const float* src;
-    float* dst;
-    int width;
-    int height;
-    const float* kernel;
-    int radius;
-} CvvdpBlurTaskData;
-
-typedef struct CvvdpMaskedDiffTaskData {
-    float* const* blurred_min_abs;
-    float* const* ref_level;
-    float* const* dst_level;
-    float* d;
-    size_t lev_size;
-    float max_v;
-    float pow_mask_c;
-} CvvdpMaskedDiffTaskData;
-
-typedef struct CvvdpBasebandDiffTaskData {
-    const float* const* ref_level;
-    const float* const* dst_level;
-    float* d;
-    size_t lev_size;
-    float sensitivity[4];
-} CvvdpBasebandDiffTaskData;
-
-typedef struct CvvdpNormTaskData {
-    const float* data;
-    double* partials;
-    int count;
-    int participant_count;
-    int power;
-} CvvdpNormTaskData;
+typedef struct CvvdpBasebandNormTaskData {
+    const float* ref_level[4], *dst_level[4];
+    float ref_denom, dst_denom, sensitivity[4];
+    int lev_size, num_channels;
+    double sum_sq[4];
+} CvvdpBasebandNormTaskData;
 
 typedef struct CvvdpSimdDispatch {
-    void (*apply_display)(const CvvdpApplyDisplayTaskData*, int, int);
-    void (*rgb_to_xyz)(const CvvdpColorTransformTaskData*, int, int);
-    void (*xyz_to_dkl)(const CvvdpColorTransformTaskData*, int, int);
-    void (*compute_temporal_channels)(const CvvdpTemporalChannelsTaskData*, int, int);
-    void (*gauss_pyr_reduce)(const CvvdpReduceTaskData*, int, int);
-    void (*gauss_pyr_expand)(const CvvdpExpandTaskData*, int, int);
-    void (*contrast)(const CvvdpContrastTaskData*, int, int);
-    void (*luma_contrast)(const CvvdpContrastTaskData*, int, int);
-    void (*normalize)(const CvvdpNormalizeTaskData*, int, int);
-    void (*min_abs)(const CvvdpMinAbsTaskData*, int, int);
-    void (*blur_horizontal)(const CvvdpBlurTaskData*, int, int);
-    void (*blur_vertical)(const CvvdpBlurTaskData*, int, int);
-    void (*baseband_diff)(const CvvdpBasebandDiffTaskData*, int, int);
+    void (*ingest_rows)(const CvvdpIngestTaskData*, int, int, int worker_id);
+    void (*temporal_plane_chunk)(const CvvdpTemporalPlaneTaskData*, int, int, int worker_id);
+    void (*gauss_pyr_reduce_rows)(const CvvdpReduceTaskData*, int, int, float* scratch);
+    void (*level_score_tile)(const CvvdpLevelScoreTaskData*, int x0, int x1, int y0, int y1, int worker_id);
+    void (*baseband_norm)(CvvdpBasebandNormTaskData*);
 } CvvdpSimdDispatch;
 
 extern const CvvdpSimdDispatch cvvdp_dispatch_c;

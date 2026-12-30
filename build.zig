@@ -118,4 +118,18 @@ pub fn build(b: *std.Build) void {
     cvvdpenc.root_module.linkLibrary(spng);
     cvvdpenc.lto = if (flto) .full else null;
     b.installArtifact(cvvdpenc);
+
+    const checks = b.addExecutable(.{
+        .name = "invariants",
+        .root_module = b.createModule(.{ .target = target, .optimize = .Debug, .link_libc = true }),
+    });
+    checks.root_module.addIncludePath(b.path("src"));
+    checks.root_module.addCSourceFile(.{ .file = b.path("tests/invariants.c"), .flags = &.{"-std=c23"} });
+    checks.root_module.linkLibrary(cvvdp);
+    const test_step = b.step("test", "Check C library and CLI invariants");
+    test_step.dependOn(&b.addRunArtifact(checks).step);
+    const cli = b.addSystemCommand(&.{"python3"});
+    cli.addFileArg(b.path("tests/cli.py"));
+    cli.addArtifactArg(cvvdpenc);
+    test_step.dependOn(&cli.step);
 }
