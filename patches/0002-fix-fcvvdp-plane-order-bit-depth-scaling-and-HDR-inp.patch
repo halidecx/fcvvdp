@@ -1,0 +1,247 @@
+From 9d31fb6fdddbaa382806271294a341b127bef750 Mon Sep 17 00:00:00 2001
+From: nauseacantwrite <80232299+nauseacantwrite@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:29:45 +0100
+Subject: [PATCH 2/2] fix: fcvvdp plane order, bit depth scaling and HDR input
+
+- Planar RGB was packed as B, R, G: ff_fill_rgba_map() gives positions in a packed pixel, but the
+  values were used as indices into desc->comp[], which is always in R, G, B order.
+- 9 to 14-bit samples were passed unscaled to a library that expects the full 16-bit range, so they
+  were read as nearly black.
+- PQ, HLG and linear input went through the sRGB curve, because the library ignores
+  FcvvdpImage.colorspace. Such input, and limited range RGB, is now refused.
+- Add gbrpf32le input in linear light, which makes the HDR display models usable, and correct the
+  documentation.
+---
+ doc/filters.texi        |   8 ++-
+ libavfilter/vf_fcvvdp.c | 124 +++++++++++++++++-----------------------
+ 2 files changed, 58 insertions(+), 74 deletions(-)
+
+diff --git a/doc/filters.texi b/doc/filters.texi
+index 3285182..64b2772 100644
+--- a/doc/filters.texi
++++ b/doc/filters.texi
+@@ -14173,7 +14173,9 @@ Both video inputs must have the same resolution and pixel format for
+ this filter to work correctly. Also it assumes that both inputs
+ have the same number of frames, which are compared one by one.
+ 
+-The fcvvdp filter currently supports RGB pixel formats.
++Integer RGB input must be SDR and full range. HDR input must be @code{gbrpf32le}
++in linear light with BT.709 primaries, where 1.0 is 100 nits; convert it first, as in
++the last example. Input that would be misread is refused.
+ 
+ The filter computes a perceptual quality score over the entire video
+ sequence using temporal pooling. The final CVVDP score is printed
+@@ -14184,7 +14186,7 @@ The filter outputs two metrics:
+ @table @option
+ @item JOD (Just-Objectionable-Difference)
+ A perceptual quality score ranging from 0 to 10, where higher values
+-indicate better quality. A JOD score of 0 means the distorted image
++indicate better quality. A JOD score of 10 means the distorted image
+ is indistinguishable from the reference.
+ 
+ @item Quality score
+@@ -14277,7 +14279,7 @@ ffmpeg -i main.mpg -i ref.mkv -lavfi "[0:v]settb=AVTB,setpts=PTS-STARTPTS[main];
+ @item
+ Use HDR PQ display model:
+ @example
+-ffmpeg -i distorted.mp4 -i reference.mp4 -lavfi "fcvvdp=display_model=standard_hdr_pq" -f null -
++ffmpeg -i distorted.mp4 -i reference.mp4 -lavfi "[0:v]zscale=t=linear:p=709:npl=100,format=gbrpf32le[d];[1:v]zscale=t=linear:p=709:npl=100,format=gbrpf32le[r];[d][r]fcvvdp=display_model=standard_hdr_pq" -f null -
+ @end example
+ @end itemize
+ 
+diff --git a/libavfilter/vf_fcvvdp.c b/libavfilter/vf_fcvvdp.c
+index 1bf1d65..944921f 100644
+--- a/libavfilter/vf_fcvvdp.c
++++ b/libavfilter/vf_fcvvdp.c
+@@ -42,7 +42,6 @@
+ #include "libavutil/rational.h"
+ 
+ #include "avfilter.h"
+-#include "drawutils.h"
+ #include "filters.h"
+ #include "framesync.h"
+ 
+@@ -60,12 +59,9 @@ typedef struct FCVVDPContext {
+     int width;
+     int height;
+     int nb_threads;
+-    int nb_components;
+-    int is_rgb;
+     int depth;
+     int bytes_per_component;
+-    uint8_t rgba_map[4];
+-    char comps[4];
++    int hdr_display;
+ 
+     uint8_t *ref_packed;
+     uint8_t *dist_packed;
+@@ -122,63 +118,62 @@ static FcvvdpColorspace map_colorspace(const AVFrame *frame)
+ 
+ static enum FcvvdpPixFmt map_pixfmt(int depth)
+ {
+-    if (depth <= 8)
+-        return CVVDP_PIXEL_FORMAT_RGB_UINT8;
+-    if (depth <= 16)
+-        return CVVDP_PIXEL_FORMAT_RGB_UINT16;
+-    return CVVDP_PIXEL_FORMAT_RGB_FLOAT;
++    return depth == 32 ? CVVDP_PIXEL_FORMAT_RGB_FLOAT :
++           depth  >  8 ? CVVDP_PIXEL_FORMAT_RGB_UINT16 : CVVDP_PIXEL_FORMAT_RGB_UINT8;
+ }
+ 
+-static int write_rgb8_packed(const AVFrame *frame, uint8_t *dst, int dst_stride,
+-                             const AVPixFmtDescriptor *desc, const uint8_t rgba_map[4])
++/* libcvvdp ignores FcvvdpImage.colorspace: it applies the sRGB curve to integer samples
++ * and takes float samples as linear light. Refuse input it would misread. */
++static int check_frame(AVFilterContext *ctx, const AVFrame *frame)
+ {
+-    const int width = frame->width;
+-    const int height = frame->height;
+-
+-    for (int y = 0; y < height; y++) {
+-        uint8_t *row = dst + (ptrdiff_t)y * dst_stride;
+-        for (int x = 0; x < width; x++) {
+-            for (int c = 0; c < 3; c++) {
+-                const int plane = desc->comp[rgba_map[c]].plane;
+-                const int step = desc->comp[rgba_map[c]].step;
+-                const int offset = desc->comp[rgba_map[c]].offset;
+-                row[x * 3 + c] = frame->data[plane][(ptrdiff_t)y * frame->linesize[plane] + x * step + offset];
+-            }
++    const FCVVDPContext *s = ctx->priv;
++    const enum AVColorTransferCharacteristic trc = frame->color_trc;
++
++    if (s->depth == 32) {
++        if (trc != AVCOL_TRC_LINEAR && trc != AVCOL_TRC_UNSPECIFIED) {
++            av_log(ctx, AV_LOG_ERROR, "Float input must be linear light, not %s.\n",
++                   av_color_transfer_name(trc));
++            return AVERROR(EINVAL);
+         }
++    } else if (s->hdr_display || trc == AVCOL_TRC_SMPTE2084 ||
++               trc == AVCOL_TRC_ARIB_STD_B67 || trc == AVCOL_TRC_LINEAR) {
++        av_log(ctx, AV_LOG_ERROR, "HDR and linear light need gbrpf32 input, linear, BT.709 "
++               "primaries, 1.0 = 100 nits, e.g. zscale=t=linear:p=709:npl=100,format=gbrpf32le.\n");
++        return AVERROR(EINVAL);
++    } else if (frame->color_range == AVCOL_RANGE_MPEG) {
++        av_log(ctx, AV_LOG_ERROR, "Limited range RGB is not supported, convert to full range.\n");
++        return AVERROR(EINVAL);
+     }
+-
+     return 0;
+ }
+ 
+-static int write_rgb16_packed(const AVFrame *frame, uint8_t *dst, int dst_stride,
+-                              const AVPixFmtDescriptor *desc, const uint8_t rgba_map[4])
++static void pack_frame_rgb(const AVFrame *frame, uint8_t *dst, int dst_stride,
++                           const AVPixFmtDescriptor *desc)
+ {
+-    const int width = frame->width;
+-    const int height = frame->height;
+-
+-    for (int y = 0; y < height; y++) {
+-        uint16_t *row = (uint16_t *)(dst + (ptrdiff_t)y * dst_stride);
+-        for (int x = 0; x < width; x++) {
+-            for (int c = 0; c < 3; c++) {
+-                const int plane = desc->comp[rgba_map[c]].plane;
+-                const int step = desc->comp[rgba_map[c]].step;
+-                const int offset = desc->comp[rgba_map[c]].offset;
+-                const uint8_t *srcp = frame->data[plane] + (ptrdiff_t)y * frame->linesize[plane] + x * step + offset;
+-                row[x * 3 + c] = AV_RL16(srcp);
++    const int depth = desc->comp[0].depth;
++    const unsigned max = depth < 16 ? (1U << depth) - 1 : 65535;
++
++    for (int c = 0; c < 3; c++) { /* components of RGB formats are always in R, G, B order */
++        const AVComponentDescriptor *comp = &desc->comp[c];
++
++        for (int y = 0; y < frame->height; y++) {
++            const uint8_t *src = frame->data[comp->plane] + comp->offset +
++                                 (ptrdiff_t)y * frame->linesize[comp->plane];
++            uint8_t *row = dst + (ptrdiff_t)y * dst_stride;
++
++            if (depth == 8) {
++                for (int x = 0; x < frame->width; x++)
++                    row[x * 3 + c] = src[x * comp->step];
++            } else if (depth == 32) {
++                for (int x = 0; x < frame->width; x++)
++                    AV_COPY32(row + 4 * (x * 3 + c), src + x * comp->step);
++            } else { /* the library expects the full 16-bit range */
++                for (int x = 0; x < frame->width; x++)
++                    AV_WN16(row + 2 * (x * 3 + c),
++                            (AV_RL16(src + x * comp->step) * 65535U + max / 2) / max);
+             }
+         }
+     }
+-
+-    return 0;
+-}
+-
+-static int pack_frame_rgb(const AVFrame *frame, uint8_t *dst, int dst_stride,
+-                          const AVPixFmtDescriptor *desc, const uint8_t rgba_map[4],
+-                          int bytes_per_component)
+-{
+-    if (bytes_per_component == 1)
+-        return write_rgb8_packed(frame, dst, dst_stride, desc, rgba_map);
+-    return write_rgb16_packed(frame, dst, dst_stride, desc, rgba_map);
+ }
+ 
+ static int do_fcvvdp(FFFrameSync *fs)
+@@ -219,15 +214,12 @@ static int do_fcvvdp(FFFrameSync *fs)
+     desc = av_pix_fmt_desc_get(dist->format);
+     av_assert0(desc);
+ 
+-    ret = pack_frame_rgb(ref, s->ref_packed, s->packed_stride, desc, s->rgba_map,
+-                         s->bytes_per_component);
+-    if (ret < 0) return ret;
+-
+-    ret = pack_frame_rgb(dist, s->dist_packed, s->packed_stride, desc, s->rgba_map,
+-                         s->bytes_per_component);
+-    if (ret < 0)
++    if ((ret = check_frame(ctx, ref)) < 0 || (ret = check_frame(ctx, dist)) < 0)
+         return ret;
+ 
++    pack_frame_rgb(ref,  s->ref_packed,  s->packed_stride, desc);
++    pack_frame_rgb(dist, s->dist_packed, s->packed_stride, desc);
++
+     ref_img.width = ref->width;
+     ref_img.height = ref->height;
+     ref_img.stride = s->packed_stride;
+@@ -296,6 +288,7 @@ static const enum AVPixelFormat pix_fmts[] = {
+     AV_PIX_FMT_GBRAP10,
+     AV_PIX_FMT_GBRAP12,
+     AV_PIX_FMT_GBRAP16,
++    AV_PIX_FMT_GBRPF32LE,
+     AV_PIX_FMT_RGB24,
+     AV_PIX_FMT_RGBA,
+     AV_PIX_FMT_RGB48LE,
+@@ -326,27 +319,16 @@ static int config_input_ref(AVFilterLink *inlink)
+         return AVERROR(EINVAL);
+     }
+ 
+-    s->is_rgb = ff_fill_rgba_map(s->rgba_map, inlink->format) >= 0;
+-    if (!s->is_rgb) {
+-        av_log(ctx, AV_LOG_ERROR,
+-               "FCVVDP currently supports only RGB pixel formats in this filter implementation.\n");
+-        return AVERROR(EINVAL);
+-    }
+-
+-    s->nb_components = desc->nb_components;
+     s->depth = desc->comp[0].depth;
+-    s->bytes_per_component = s->depth > 8 ? 2 : 1;
++    s->bytes_per_component = (s->depth + 7) / 8;
++    s->hdr_display = s->display_model >= CVVDP_DISPLAY_STANDARD_HDR_PQ &&
++                     s->display_model <= CVVDP_DISPLAY_STANDARD_HDR_LINEAR_ZOOM;
+     s->width = inlink->w;
+     s->height = inlink->h;
+     s->packed_stride = s->width * 3 * s->bytes_per_component;
+     s->packed_buf_size = (size_t)s->packed_stride * s->height;
+     s->nb_threads = ff_filter_get_nb_threads(ctx);
+ 
+-    s->comps[0] = 'r';
+-    s->comps[1] = 'g';
+-    s->comps[2] = 'b';
+-    s->comps[3] = 'a';
+-
+     s->ref_packed = av_malloc(s->packed_buf_size);
+     s->dist_packed = av_malloc(s->packed_buf_size);
+     if (!s->ref_packed || !s->dist_packed)
+-- 
+2.52.1
+

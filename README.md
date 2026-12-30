@@ -97,13 +97,13 @@ Library usage is clearly defined in `cvvdp.h`.
 ```sh
 git clone https://code.ffmpeg.org/FFmpeg/FFmpeg.git ffmpeg
 cd ffmpeg
-git checkout n8.0
+git checkout n9.1
 ```
 
-1. Apply patch (change path to point to your cloned copy of fcvvdp):
+1. Apply patches (change path to point to your cloned copy of fcvvdp):
 
 ```sh
-git apply ~/fcvvdp/patches/0001-feat-fcvvdp-support.patch
+git apply ~/fcvvdp/patches/*.patch
 ```
 
 2. Configure & build FFmpeg:
@@ -116,7 +116,13 @@ make -j$(nproc)
 Example usage:
 
 ```
-./ffmpeg -i src -i dst -lavfi "fcvvdp" -f null -
+./ffmpeg -i dst -i src -lavfi "fcvvdp" -f null -
+```
+
+HDR input has to be converted to linear light first (this needs `--enable-libzimg`):
+
+```
+./ffmpeg -i dst -i src -lavfi "[0:v]zscale=t=linear:p=709:npl=100,format=gbrpf32le[d];[1:v]zscale=t=linear:p=709:npl=100,format=gbrpf32le[r];[d][r]fcvvdp=display_model=standard_hdr_pq" -f null -
 ```
 
 For more help, see `./ffmpeg --help filter=fcvvdp`.
