@@ -177,8 +177,8 @@ static CV_NOINLINE void cvk_ingest_single_row(const CvvdpIngestTaskData* const d
     const bool is_hdr = data->is_hdr;
     const FcvvdpPixFmt fmt0 = data->img[0]->format, fmt1 = data->img[1]->format;
     const bool both_u8 = (fmt0 == CVVDP_PIXEL_FORMAT_RGB_UINT8 && fmt1 == CVVDP_PIXEL_FORMAT_RGB_UINT8);
-    const uint8_t* const src0 = (const uint8_t*)data->img[0]->data + (size_t)y * data->stride[0];
-    const uint8_t* const src1 = (const uint8_t*)data->img[1]->data + (size_t)y * data->stride[1];
+    const uint8_t* const src0 = (const uint8_t*)data->img[0]->data + (ptrdiff_t)y * data->stride[0];
+    const uint8_t* const src1 = (const uint8_t*)data->img[1]->data + (ptrdiff_t)y * data->stride[1];
     const size_t ro = (size_t)y * w;
 #if CVVDP_VLEN > 1
     const bool both_f32 = (fmt0 == CVVDP_PIXEL_FORMAT_RGB_FLOAT && fmt1 == CVVDP_PIXEL_FORMAT_RGB_FLOAT);

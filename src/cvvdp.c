@@ -753,8 +753,9 @@ static int cvvdp_resolve_stride(const FcvvdpImage* const img, FcvvdpError* const
     }
     const int row = img->width * 3 * bytes;
     const int stride = img->stride ? img->stride : row;
-    if (stride < row || stride % bytes || (uintptr_t)img->data % bytes ||
-        (size_t)(img->height - 1) > (SIZE_MAX - row) / stride ||
+    const size_t pitch = stride < 0 ? -(int64_t)stride : stride;
+    if (pitch < (size_t)row || pitch % bytes || (uintptr_t)img->data % bytes ||
+        (size_t)(img->height - 1) > (PTRDIFF_MAX - row) / pitch ||
         (unsigned)img->colorspace > CVVDP_COLORSPACE_HLG)
         *err = CVVDP_ERROR_INVALID_FORMAT;
     return stride;

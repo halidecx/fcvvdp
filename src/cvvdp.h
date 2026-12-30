@@ -137,9 +137,10 @@ typedef struct FcvvdpDisplayParams {
 
 /* Interleaved RGB. Integer samples are decoded as sRGB and float samples
  * must be finite linear RGB. The colorspace tag does not convert transfer
- * functions. Use zero stride for packed rows, otherwise a positive byte
- * stride >= row size. Data and stride must be sample-aligned. The caller
- * supplies at least (height - 1) * effective_stride + row_size bytes. */
+ * functions. Data points to the first logical row. Use zero for packed
+ * rows or a signed byte stride with magnitude >= row size (negative for
+ * bottom-up storage). Data and stride must be sample-aligned. The caller
+ * supplies at least (height - 1) * abs(effective_stride) + row_size bytes. */
 typedef struct FcvvdpImage {
     int width, height, stride;
     const void* data;
