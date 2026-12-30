@@ -18,6 +18,7 @@
 #define FCVVDP_INTERNAL_H
 
 #include <stdlib.h>
+#include <string.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include "cvvdp.h"
@@ -36,15 +37,71 @@
 #define CVVDP_MAX_THREADS 32 // max thread cnt
 #define CVVDP_MAX_TEMPORAL_TAPS 256 // max temporal filter taps in fast path
 
-/* Use native fp16 for temporal ring storage on aarch64 to halve DRAM traffic.
- * ring_ref stores ref DKL; ring_dis stores delta = (dis - ref) DKL so tiny
- * differences retain full 11-bit fp16 precision regardless of luminance scale. */
+/* Use fp16 for temporal ring and L0 storage on aarch64 and x86-64 to halve DRAM
+ * traffic. ring_ref stores ref DKL; ring_dis stores delta = (dis - ref) DKL so
+ * tiny differences retain full 11-bit fp16 precision regardless of luminance. */
 #if defined(__aarch64__)
 typedef __fp16 cvvdp_ring_t;
 #define CVVDP_RING_FP16 1
+static inline float cvvdp_ring_to_f32(const cvvdp_ring_t x) { return (float)x; }
+static inline cvvdp_ring_t cvvdp_f32_to_ring(const float x) { return (__fp16)x; }
+#elif defined(__x86_64__)
+typedef uint16_t cvvdp_ring_t;
+#define CVVDP_RING_FP16 1
+#if defined(__F16C__)
+#include <immintrin.h>
+static inline float cvvdp_ring_to_f32(const cvvdp_ring_t h) { return _cvtsh_ss(h); }
+static inline cvvdp_ring_t cvvdp_f32_to_ring(const float f) { return _cvtss_sh(f, _MM_FROUND_TO_NEAREST_INT); }
+#else
+static inline float cvvdp_ring_to_f32(const cvvdp_ring_t h) {
+    const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x03ffu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) bits = sign;
+        else { const float v = (float)mant * (1.0f / 16777216.0f); return sign ? -v : v; }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+static inline cvvdp_ring_t cvvdp_f32_to_ring(const float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u, abs_b = bits & 0x7fffffffu;
+    if (abs_b >= 0x47800000u) return (uint16_t)(sign | (abs_b > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    if (abs_b < 0x38800000u) {
+        if (abs_b < 0x33000000u) return (uint16_t)sign;
+        const uint32_t e = 126u - (abs_b >> 23), m = 0x00800000u | (abs_b & 0x007fffffu);
+        return (uint16_t)(sign | ((m + (1u << (e - 1u)) - 1u + ((m >> e) & 1u)) >> e));
+    }
+    const uint32_t b = abs_b - 0x38000000u;
+    return (uint16_t)(sign | ((b + 0x00000fffu + ((b >> 13) & 1u)) >> 13));
+}
+#endif
 #else
 typedef float cvvdp_ring_t;
 #define CVVDP_RING_FP16 0
+static inline float cvvdp_ring_to_f32(const cvvdp_ring_t x) { return x; }
+static inline cvvdp_ring_t cvvdp_f32_to_ring(const float x) { return x; }
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CV_INLINE static inline __attribute__((always_inline))
+#define CV_NOINLINE __attribute__((noinline))
+#else
+#define CV_INLINE static inline
+#define CV_NOINLINE
+#endif
+
+#if defined(__clang__)
+#define CV_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#else
+#define CV_NO_UNROLL
 #endif
 
 static const float GAUSS_PYR_KERNEL[5] = {
@@ -187,7 +244,7 @@ typedef struct CvvdpReduceTaskData {
 
 typedef struct CvvdpPartialSq { _Alignas(64) double sum[4]; } CvvdpPartialSq;
 
-#define CVVDP_TILE_W 960
+#define CVVDP_TILE_W 640
 #define CVVDP_BLUR_SLOTS 24
 #define CVVDP_DIFF_SLOTS 16
 // Per channel: six expansion rows, mask and two rings. Fixed: seven work rows and 4x4 outputs.
@@ -225,6 +282,8 @@ typedef struct CvvdpSimdDispatch {
     void (*ingest_rows)(const CvvdpIngestTaskData*, int, int, int worker_id);
     void (*temporal_plane_chunk)(const CvvdpTemporalPlaneTaskData*, int, int, int worker_id);
     void (*gauss_pyr_reduce_rows)(const CvvdpReduceTaskData*, int, int, float* scratch);
+    void (*compute_expand_border_l0)(const cvvdp_ring_t* ref, const cvvdp_ring_t* del,
+                                     float* border_ref, float* border_dst, int w, int h);
     void (*level_score_tile)(const CvvdpLevelScoreTaskData*, int x0, int x1, int y0, int y1, int worker_id);
     void (*baseband_norm)(CvvdpBasebandNormTaskData*);
 } CvvdpSimdDispatch;
@@ -253,6 +312,7 @@ static int cvvdp_x86_has_avx2_fma(void) {
     if (!(ecx & (1u << 26))) return 0;
     if (!(ecx & (1u << 27))) return 0;
     if (!(ecx & (1u << 28))) return 0;
+    if (!(ecx & (1u << 29))) return 0;
     if (!(ecx & (1u << 12))) return 0;
 
     unsigned int xcr0_lo, xcr0_hi;

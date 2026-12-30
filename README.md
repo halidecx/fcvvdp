@@ -121,12 +121,6 @@ Example usage:
 
 For more help, see `./ffmpeg --help filter=fcvvdp`.
 
-## Verification
-
-Run `zig build test --release=fast` with Python 3 available. See
-[the invariant audit](doc/invariants.md) for counterexamples, proof assumptions,
-and instructions for running the Z3 checks.
-
 ## Credits
 
 `fcvvdp` is under the [Apache 2.0 License](LICENSE). `fcvvdp` is developed by

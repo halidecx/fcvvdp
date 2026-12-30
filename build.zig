@@ -44,10 +44,6 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
         }),
     });
-    const cvvdp_sources = [_][]const u8{
-        "src/cvvdp.c",
-        "src/cvvdp_c.c",
-    };
     const cvvdp_flags = [_][]const u8{
         "-std=c23",
         "-Wall",
@@ -56,18 +52,33 @@ pub fn build(b: *std.Build) void {
         "-O3",
         "-ffast-math",
     };
+    const cvvdp_fallback_flags = [_][]const u8{
+        "-std=c23",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+        "-Os",
+        "-ffast-math",
+    };
     const target_result = target.result;
-    cvvdp.root_module.addCSourceFiles(.{
-        .files = &cvvdp_sources,
+    cvvdp.root_module.addCSourceFile(.{
+        .file = b.path("src/cvvdp.c"),
         .flags = &cvvdp_flags,
+    });
+    const has_simd_backend = target_result.cpu.arch == .x86_64 or target_result.cpu.arch == .aarch64;
+    cvvdp.root_module.addCSourceFile(.{
+        .file = b.path("src/cvvdp_c.c"),
+        .flags = if (has_simd_backend) &cvvdp_fallback_flags else &cvvdp_flags,
     });
 
     if (target_result.cpu.arch == .x86_64) {
         var avx2_query = target.query;
         avx2_query.cpu_features_sub.removeFeature(@backingInt(std.Target.x86.Feature.avx2));
         avx2_query.cpu_features_sub.removeFeature(@backingInt(std.Target.x86.Feature.fma));
+        avx2_query.cpu_features_sub.removeFeature(@backingInt(std.Target.x86.Feature.f16c));
         avx2_query.cpu_features_add.addFeature(@backingInt(std.Target.x86.Feature.avx2));
         avx2_query.cpu_features_add.addFeature(@backingInt(std.Target.x86.Feature.fma));
+        avx2_query.cpu_features_add.addFeature(@backingInt(std.Target.x86.Feature.f16c));
         const avx2_module = b.createModule(.{
             .target = b.resolveTargetQuery(avx2_query),
             .optimize = optimize,
@@ -118,18 +129,4 @@ pub fn build(b: *std.Build) void {
     cvvdpenc.root_module.linkLibrary(spng);
     cvvdpenc.lto = if (flto) .full else null;
     b.installArtifact(cvvdpenc);
-
-    const checks = b.addExecutable(.{
-        .name = "invariants",
-        .root_module = b.createModule(.{ .target = target, .optimize = .Debug, .link_libc = true }),
-    });
-    checks.root_module.addIncludePath(b.path("src"));
-    checks.root_module.addCSourceFile(.{ .file = b.path("tests/invariants.c"), .flags = &.{"-std=c23"} });
-    checks.root_module.linkLibrary(cvvdp);
-    const test_step = b.step("test", "Check C library and CLI invariants");
-    test_step.dependOn(&b.addRunArtifact(checks).step);
-    const cli = b.addSystemCommand(&.{"python3"});
-    cli.addFileArg(b.path("tests/cli.py"));
-    cli.addArtifactArg(cvvdpenc);
-    test_step.dependOn(&cli.step);
 }

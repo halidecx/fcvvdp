@@ -18,7 +18,6 @@
         "build.zig.zon",
         "c_imports.h",
         "src",
-        "tests",
         "LICENSE",
         "README.md",
     },

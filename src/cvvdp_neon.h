@@ -39,7 +39,6 @@ static inline cv_vec cv_min(const cv_vec a, const cv_vec b) { return vminq_f32(a
 static inline cv_vec cv_max(const cv_vec a, const cv_vec b) { return vmaxq_f32(a, b); }
 static inline cv_vec cv_abs(const cv_vec a) { return vabsq_f32(a); }
 static inline cv_vec cv_abd(const cv_vec a, const cv_vec b) { return vabdq_f32(a, b); }
-static inline cv_vec cv_div(const cv_vec a, const cv_vec b) { return vdivq_f32(a, b); }
 static inline float cv_hsum(const cv_vec a) { return vaddvq_f32(a); }
 
 static inline cv_vec cv_rcp(const cv_vec x) {
@@ -94,14 +93,14 @@ static inline void cv_store_ring1(cvvdp_ring_t* const p, const cv_vec v) {
     vst1_f16(p, vcvt_f16_f32(v));
 }
 
-static inline void cv_load_rgb(const FcvvdpImage* const img, const uint8_t* const src_row,
+CV_INLINE void cv_load_rgb_fmt(const FcvvdpPixFmt fmt, const uint8_t* const src_row,
                                const int x, const float* const u8_lut, const float* const u16_lut,
                                cv_vec* const r, cv_vec* const g, cv_vec* const b)
 {
-    if (img->format == CVVDP_PIXEL_FORMAT_RGB_FLOAT) {
+    if (fmt == CVVDP_PIXEL_FORMAT_RGB_FLOAT) {
         const float32x4x3_t rgb = vld3q_f32((const float*)src_row + x * 3);
         *r = rgb.val[0]; *g = rgb.val[1]; *b = rgb.val[2];
-    } else if (img->format == CVVDP_PIXEL_FORMAT_RGB_UINT8) {
+    } else if (fmt == CVVDP_PIXEL_FORMAT_RGB_UINT8) {
         const uint8_t* const p = src_row + x * 3;
         *r = cv_load((const float[4]){ u8_lut[p[0]], u8_lut[p[3]], u8_lut[p[6]], u8_lut[p[9]] });
         *g = cv_load((const float[4]){ u8_lut[p[1]], u8_lut[p[4]], u8_lut[p[7]], u8_lut[p[10]] });

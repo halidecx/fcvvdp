@@ -225,6 +225,7 @@ typedef struct DisplayPreset {
 static bool finite_float(float x) {
     uint32_t bits;
     memcpy(&bits, &x, sizeof(bits));
+    __asm__("" : "+r"(bits));
     return (bits & 0x7f800000u) != 0x7f800000u;
 }
 
@@ -343,7 +344,7 @@ static FcvvdpError cvvdp_temporal_ring_init(TemporalRingBuf* const r, const int 
     r->max_frames = r->filter.size;
     const size_t frame = (size_t)w * h * 3;
     if (r->max_frames > 1 && (frame > SIZE_MAX / sizeof(cvvdp_ring_t) / r->max_frames ||
-        !(r->data = calloc(frame * r->max_frames, sizeof(cvvdp_ring_t))))) {
+        !(r->data = malloc(frame * r->max_frames * sizeof(cvvdp_ring_t))))) {
         cvvdp_temporal_filter_destroy(&r->filter);
         return CVVDP_ERROR_OUT_OF_MEMORY;
     }
@@ -389,60 +390,6 @@ static void cvvdp_compute_expand_border(const float* const original, float* cons
     }
 }
 
-static void cvvdp_reduce_border_px_l0(const cvvdp_ring_t* const ref, const cvvdp_ring_t* const del,
-                                      const int w, const int h, const int x, const int y,
-                                      float* const out_ref, float* const out_dst)
-{
-    float vr = 0.0f, vd = 0.0f;
-    for (int dy = -2; dy <= 2; dy++) {
-        const size_t roff = (size_t)cvvdp_reflect(y * 2 + dy, h) * w;
-        float rs = 0.0f, ds = 0.0f;
-        for (int dx = -2; dx <= 2; dx++) {
-            const float wx = GAUSS_PYR_KERNEL[dx + 2];
-            const int rx = cvvdp_reflect(x * 2 + dx, w);
-            const float rv = (float)ref[roff + rx];
-            rs += wx * rv; ds += wx * (rv + (float)del[roff + rx]);
-        }
-        vr += GAUSS_PYR_KERNEL[dy + 2] * rs;
-        vd += GAUSS_PYR_KERNEL[dy + 2] * ds;
-    }
-    *out_ref = vr; *out_dst = vd;
-}
-
-static void cvvdp_compute_expand_border_l0(const cvvdp_ring_t* const ref, const cvvdp_ring_t* const del,
-                                           float* const border_ref, float* const border_dst, const int w, const int h)
-{
-    const int sw = (w + 1) >> 1, sh = (h + 1) >> 1;
-    const float w0 = GAUSS_PYR_KERNEL[0], w1 = GAUSS_PYR_KERNEL[1], w2 = GAUSS_PYR_KERNEL[2];
-    const int tb_y[2] = { -1, sh };
-    for (int side = 0; side < 2; side++) {
-        float* const br = border_ref + side * (sw + 2), *const bd = border_dst + side * (sw + 2);
-        const cvvdp_ring_t* rr[5], *dr[5];
-        for (int k = 0; k < 5; k++) {
-            const size_t ro = (size_t)cvvdp_reflect(tb_y[side] * 2 + k - 2, h) * w;
-            rr[k] = ref + ro; dr[k] = del + ro;
-        }
-        for (int x = -1; x <= sw; x++) {
-            const int sx = x * 2;
-            if (sx >= 2 && sx + 2 < w) {
-                float vr = 0.0f, vd = 0.0f;
-                for (int k = 0; k < 5; k++) {
-                    const cvvdp_ring_t* const r = rr[k] + sx, *const d = dr[k] + sx;
-                    vr += GAUSS_PYR_KERNEL[k] * (w2 * (float)r[0] + w1 * ((float)r[-1] + (float)r[1]) + w0 * ((float)r[-2] + (float)r[2]));
-                    vd += GAUSS_PYR_KERNEL[k] * (w2 * (float)d[0] + w1 * ((float)d[-1] + (float)d[1]) + w0 * ((float)d[-2] + (float)d[2]));
-                }
-                br[x + 1] = vr; bd[x + 1] = vr + vd;
-            } else {
-                cvvdp_reduce_border_px_l0(ref, del, w, h, x, tb_y[side], &br[x + 1], &bd[x + 1]);
-            }
-        }
-    }
-    for (int y = 0; y < sh; y++) {
-        cvvdp_reduce_border_px_l0(ref, del, w, h, -1, y, &border_ref[2 * (sw + 2) + y * 2], &border_dst[2 * (sw + 2) + y * 2]);
-        cvvdp_reduce_border_px_l0(ref, del, w, h, sw, y, &border_ref[2 * (sw + 2) + y * 2 + 1], &border_dst[2 * (sw + 2) + y * 2 + 1]);
-    }
-}
-
 static int cvvdp_get_band_frequencies(const int w, const int h, const float ppd, float* const out_freqs) {
     const int max_res = (int)log2f((float)imin(w, h)) - 1;
     const int max_ppd = (int)ceilf(-log2f(0.4f / 0.3228f / ppd)) + 3;
@@ -476,13 +423,24 @@ static FcvvdpError cvvdp_csf_init(Csf* const csf, const int width, const int hei
             for (int l = 0; l < CVVDP_LUT_SIZE; l++)
                 csf->log_S_LUT[(b * 4 + ch) * CVVDP_LUT_SIZE + l] = D2LUT[ch][l][ri] + (D2LUT[ch][l][ri + 1] - D2LUT[ch][l][ri]) * slope;
         float* const fine = csf->S_fine_LUT + (size_t)b * (CVVDP_CSF_FINE_SIZE + 1) * 4;
-        for (int k = 0; k <= CVVDP_CSF_FINE_SIZE; k++) {
-            const float f31 = (float)k * (31.0f / (float)CVVDP_CSF_FINE_SIZE);
-            const int i0 = iclip((int)f31, 0, 30);
-            const float a = fclip(f31 - (float)i0, 0.0f, 1.0f);
-            for (int ch = 0; ch < 4; ch++) {
-                const float* const lut = csf->log_S_LUT + (b * 4 + ch) * CVVDP_LUT_SIZE;
-                fine[k * 4 + ch] = powf(10.0f, lut[i0] * (1.0f - a) + lut[i0 + 1] * a + CVVDP_SENSITIVITY_CORRECTION / 20.0f) * ch_gain[ch];
+        const float corr = CVVDP_SENSITIVITY_CORRECTION / 20.0f;
+        const float inv_fine = 31.0f / (float)CVVDP_CSF_FINE_SIZE;
+        for (int ch = 0; ch < 4; ch++) {
+            const float* const lut = csf->log_S_LUT + (b * 4 + ch) * CVVDP_LUT_SIZE;
+            int prev_i0 = -1;
+            float val = 0.0f, step_mul = 1.0f;
+            for (int k = 0; k <= CVVDP_CSF_FINE_SIZE; k++) {
+                const float f31 = (float)k * inv_fine;
+                const int i0 = iclip((int)f31, 0, 30);
+                if (i0 != prev_i0) {
+                    const float a = fclip(f31 - (float)i0, 0.0f, 1.0f);
+                    val = powf(10.0f, lut[i0] * (1.0f - a) + lut[i0 + 1] * a + corr) * ch_gain[ch];
+                    step_mul = powf(10.0f, (lut[i0 + 1] - lut[i0]) * inv_fine);
+                    prev_i0 = i0;
+                } else {
+                    val *= step_mul;
+                }
+                fine[k * 4 + ch] = val;
             }
         }
     }
@@ -547,6 +505,14 @@ static void cvvdp_batch_reduce_border_task(void* user_data, int start, int end, 
     }
 }
 
+static void cvvdp_border_l0_task(void* user_data, int start, int end, int worker_id) {
+    (void)worker_id;
+    FcvvdpCtx* const c = (FcvvdpCtx*)user_data;
+    for (int ch = start; ch < end; ch++)
+        g_cvvdp_dispatch->compute_expand_border_l0(c->L0_ref[ch], c->L0_del[ch],
+                                                   c->pyr_border[ch], c->pyr_border[4 + ch], c->width, c->height);
+}
+
 static void cvvdp_level_score_task(void* user_data, int start, int end, int worker_id) {
     const CvvdpLevelScoreTaskData* const d = (const CvvdpLevelScoreTaskData*)user_data;
     const int tx_cnt = d->tiles_x;
@@ -561,7 +527,7 @@ static void cvvdp_level_score_task(void* user_data, int start, int end, int work
     }
 }
 
-#define CVVDP_LARGE_LEVEL_THRESHOLD 16384
+#define CVVDP_LARGE_LEVEL_THRESHOLD 65536
 
 static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_reduced) {
     const int num_levels = c->csf.num_bands;
@@ -587,15 +553,15 @@ static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_re
         if (!is_baseband) {
             const int sh = (ch_h + 1) >> 1;
             if (lev == 0 && l0_already_reduced) {
-                for (int ch = 0; ch < nch; ch++)
-                    cvvdp_compute_expand_border_l0(c->L0_ref[ch], c->L0_del[ch], c->pyr_border[ch], c->pyr_border[4 + ch], cw, ch_h);
+                if (is_large) cvvdp_parallel_for(pool, nch, 1, cvvdp_border_l0_task, c);
+                else          cvvdp_border_l0_task(c, 0, nch, 0);
             } else if (lev == 0) {
                 // Long filters use the scalar path. Level two is not live yet.
                 float* tmp_r = alt_ref[0], *tmp_d = alt_dst[0];
                 for (int ch = 0; ch < nch; ch++) {
                     for (size_t i = 0; i < lev_size; i++) {
-                        tmp_r[i] = (float)c->L0_ref[ch][i];
-                        tmp_d[i] = tmp_r[i] + (float)c->L0_del[ch][i];
+                        tmp_r[i] = cvvdp_ring_to_f32(c->L0_ref[ch][i]);
+                        tmp_d[i] = tmp_r[i] + cvvdp_ring_to_f32(c->L0_del[ch][i]);
                     }
                     CvvdpReduceTaskData rr = { tmp_r, next_ref[ch], cw, ch_h }, rd = { tmp_d, next_dst[ch], cw, ch_h };
                     g_cvvdp_dispatch->gauss_pyr_reduce_rows(&rr, 0, sh, c->worker_scratch[0]);
@@ -622,15 +588,15 @@ static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_re
             int tile_w = imin(cw, CVVDP_TILE_W), tiles_x = (cw + tile_w - 1) / tile_w;
             int tile_h = ch_h, tiles_y = 1;
             if (is_large) {
-                const int target_tiles = participant_count * 3, max_ty = imax(1, ch_h / 64);
-                const int min_tx = (target_tiles + max_ty - 1) / max_ty;
-                if (min_tx > tiles_x) {
-                    tiles_x = imin(min_tx, imax(1, cw / 256));
+                const int target_tiles = imin(participant_count * 3, imax(participant_count, (int)(lev_size / 16384)));
+                const int pref_tx = imax(tiles_x, imin(cw / 240, imax(1, target_tiles / imax(1, ch_h / 128))));
+                if (pref_tx > tiles_x) {
+                    tiles_x = pref_tx;
                     tile_w = imin(CVVDP_TILE_W, ((cw + tiles_x - 1) / tiles_x + 1) & ~1);
                     tiles_x = (cw + tile_w - 1) / tile_w;
                 }
                 const int target_ty = imax(1, (target_tiles + tiles_x - 1) / tiles_x);
-                tile_h = (imax(32, (ch_h + target_ty - 1) / target_ty) + 1) & ~1;
+                tile_h = (imax(64, (ch_h + target_ty - 1) / target_ty) + 1) & ~1;
                 tiles_y = (ch_h + tile_h - 1) / tile_h;
             }
 
@@ -671,8 +637,8 @@ static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_re
             if (lev == 0) {
                 for (int ch = 0; ch < nch; ch++) {
                     for (size_t i = 0; i < lev_size; i++) {
-                        next_ref[ch][i] = (float)c->L0_ref[ch][i];
-                        next_dst[ch][i] = next_ref[ch][i] + (float)c->L0_del[ch][i];
+                        next_ref[ch][i] = cvvdp_ring_to_f32(c->L0_ref[ch][i]);
+                        next_dst[ch][i] = next_ref[ch][i] + cvvdp_ring_to_f32(c->L0_del[ch][i]);
                     }
                     cur_ref[ch] = next_ref[ch]; cur_dst[ch] = next_dst[ch];
                 }
@@ -737,8 +703,8 @@ FcvvdpError cvvdp_create(const int width, const int height, const float fps,
     const size_t plane_size = (size_t)width * height;
     const int n_l0 = c->ring_ref.max_frames > 1 ? 4 : 3;
     for (int ch = 0; ch < n_l0; ch++) {
-        c->L0_ref[ch] = (cvvdp_ring_t*)calloc(plane_size, sizeof(cvvdp_ring_t));
-        c->L0_del[ch] = (cvvdp_ring_t*)calloc(plane_size, sizeof(cvvdp_ring_t));
+        c->L0_ref[ch] = (cvvdp_ring_t*)malloc(plane_size * sizeof(cvvdp_ring_t));
+        c->L0_del[ch] = (cvvdp_ring_t*)malloc(plane_size * sizeof(cvvdp_ring_t));
         if (!c->L0_ref[ch] || !c->L0_del[ch]) goto fail;
     }
 
@@ -746,11 +712,14 @@ FcvvdpError cvvdp_create(const int width, const int height, const float fps,
     const size_t lev1_sz = (size_t)w1 * h1, lev2_sz = (size_t)w2 * h2, bsz = (size_t)(2 * (w1 + 2) + 2 * h1 + 8);
     // Reserve all frame storage before either temporal ring can advance.
     const bool long_filter = c->ring_ref.max_frames > CVVDP_MAX_TEMPORAL_TAPS;
-    for (int s = 0; s < 8; s++) {
-        c->pyr_scratch_a[s] = cvvdp_alloc_float(c->csf.num_bands == 1 ? plane_size : lev1_sz);
-        c->pyr_scratch_b[s] = cvvdp_alloc_float(long_filter && (s == 0 || s == 4) ? plane_size : lev2_sz);
-        c->pyr_border[s] = cvvdp_alloc_float(bsz);
-        if (!c->pyr_scratch_a[s] || !c->pyr_scratch_b[s] || !c->pyr_border[s]) goto fail;
+    for (int ch = 0; ch < n_l0; ch++) {
+        for (int p = 0; p < 2; p++) {
+            const int s = p * 4 + ch;
+            c->pyr_scratch_a[s] = (float*)malloc((c->csf.num_bands == 1 ? plane_size : lev1_sz) * sizeof(float));
+            c->pyr_scratch_b[s] = (float*)malloc((long_filter && ch == 0 ? plane_size : lev2_sz) * sizeof(float));
+            c->pyr_border[s] = (float*)malloc(bsz * sizeof(float));
+            if (!c->pyr_scratch_a[s] || !c->pyr_scratch_b[s] || !c->pyr_border[s]) goto fail;
+        }
     }
 
     const int pcnt = c->thread_pool ? c->thread_pool->worker_count + 1 : 1;
@@ -758,7 +727,7 @@ FcvvdpError cvvdp_create(const int width, const int height, const float fps,
     const size_t ts = CVVDP_TILE_ROWS * tile_stride, fs = (size_t)6 * (size_t)width + (size_t)30 * (size_t)w1 + 32;
     c->worker_scratch_floats = ts > fs ? ts : fs;
     for (int t = 0; t < pcnt; t++)
-        if (!(c->worker_scratch[t] = cvvdp_alloc_float(c->worker_scratch_floats))) goto fail;
+        if (!(c->worker_scratch[t] = (float*)malloc(c->worker_scratch_floats * sizeof(float)))) goto fail;
 
     *out_c = c;
     return CVVDP_OK;
@@ -911,11 +880,11 @@ FcvvdpError cvvdp_process_frame(FcvvdpCtx* const c, const FcvvdpImage* const ref
                     const cvvdp_ring_t* const fd = cvvdp_temporal_ring_get_frame(rdis, k);
                     for (int ch = 0; ch < 4; ch++) {
                         const size_t po = (ch == 3 ? 0 : (size_t)ch * plane_size) + i;
-                        sr[ch] += (float)fr[po] * rref->filter.kernel[ch][k];
-                        sd[ch] += (float)fd[po] * rref->filter.kernel[ch][k];
+                        sr[ch] += cvvdp_ring_to_f32(fr[po]) * rref->filter.kernel[ch][k];
+                        sd[ch] += cvvdp_ring_to_f32(fd[po]) * rref->filter.kernel[ch][k];
                     }
                 }
-                for (int ch = 0; ch < 4; ch++) { c->L0_ref[ch][i] = (cvvdp_ring_t)sr[ch]; c->L0_del[ch][i] = (cvvdp_ring_t)sd[ch]; }
+                for (int ch = 0; ch < 4; ch++) { c->L0_ref[ch][i] = cvvdp_f32_to_ring(sr[ch]); c->L0_del[ch][i] = cvvdp_f32_to_ring(sd[ch]); }
             }
         }
     }
