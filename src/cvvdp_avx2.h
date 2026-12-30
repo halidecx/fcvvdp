@@ -47,6 +47,7 @@ static inline float cv_hsum(const cv_vec v) {
     return _mm_cvtss_f32(sum);
 }
 
+static inline bool cv_any_negative(const cv_vec tag) { return _mm256_movemask_ps(tag) != 0; }
 static inline cv_vec cv_if_negative(const cv_vec tag, const cv_vec yes, const cv_vec no) {
     return _mm256_blendv_ps(no, yes, tag);
 }

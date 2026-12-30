@@ -67,6 +67,9 @@ static inline void cvk_reduce_v_ring(float* const ring[5], const int base, float
                      ring[(base + 3) % 5], ring[(base + 4) % 5], dst, dst_w);
 }
 
+// Scale rounding errors out of the FP16 subnormal range before storing.
+#define CVVDP_RESIDUAL_SCALE 1024.0f
+
 static inline void cvk_load_rgb_px(const FcvvdpImage* const img, const uint8_t* const src_row,
                                    const int x, const float* const u8_lut, const float* const u16_lut,
                                    float rgb[3])
@@ -116,13 +119,17 @@ CV_INLINE void cvk_ingest_vec(const FcvvdpPixFmt fmt0, const FcvvdpPixFmt fmt1,
 /* Keep each vector's three channels adjacent in the ring so a temporal
  * tap reads one contiguous block. The scalar tail uses one lane per block. */
 CV_INLINE void cvk_store_temporal(cvvdp_ring_t* const ref,
-                                  const cv_vec r[3], const cv_vec d[3])
+                                  const cv_vec r[3], const cv_vec d[3], cvvdp_ring_t* const residual)
 {
     const cv_vec zero = cv_set1(0.0f);
     const cv_vec tag = cv_sub(d[0], cv_mul_s(r[0], 0.5f));
     for (int ch = 0; ch < 3; ch++) {
         cv_store_ring1(ref + ch * CVVDP_VLEN, ch == 0 ? cv_if_negative(tag, cv_sub(zero, r[0]), r[0]) : r[ch]);
         cv_store_ring1(ref + (3 + ch) * CVVDP_VLEN, cv_sub(d[ch], cv_if_negative(tag, zero, r[ch])));
+    }
+    if (residual && cv_any_negative(tag)) {
+        const cv_vec error = cv_sub(d[0], cv_load_ring1(ref + 3 * CVVDP_VLEN));
+        cv_store_ring1(residual, cv_mul_s(cv_if_negative(tag, error, zero), CVVDP_RESIDUAL_SCALE));
     }
 }
 
@@ -156,7 +163,7 @@ CV_INLINE int cvk_ingest_vec_loop(const FcvvdpPixFmt fmt0, const FcvvdpPixFmt fm
     for (; x + CVVDP_VLEN <= w; x += CVVDP_VLEN) {
         cv_vec a0[3], a1[3];
         cvk_ingest_vec(fmt0, fmt1, src0, src1, x, both_u8, is_hdr, u8_lut, u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, a0, a1);
-        if (ring) cvk_store_temporal(ring + 6 * x, a0, a1);
+        if (ring) cvk_store_temporal(ring + 6 * x, a0, a1, is_hdr ? ring + 6 * w + x : NULL);
         for (int ch = 0; ch < 3; ch++) {
             if (row_ref) { cv_store(row_ref[ch] + x, a0[ch]); cv_store(row_dst[ch] + x, a1[ch]); }
             if (store_l0) { cv_store_ring1(l0_r[ch] + x, a0[ch]); cv_store_ring1(l0_d[ch] + x, a1[ch]); }
@@ -195,7 +202,7 @@ static CV_NOINLINE void cvk_ingest_single_row(const CvvdpIngestTaskData* const d
     const cv_vec vexp = cv_set1(exposure), vsdr_s = cv_set1(sdr_scale), vhdr_s = cv_set1(hdr_scale);
     const cv_vec vhdr_m = cv_set1(hdr_min), vpeak = cv_set1(Y_peak), voff = cv_set1(offset);
     if (both_u8) {
-        x = cvk_ingest_vec_loop(CVVDP_PIXEL_FORMAT_RGB_UINT8, CVVDP_PIXEL_FORMAT_RGB_UINT8, src0, src1, w, true, false,
+        x = cvk_ingest_vec_loop(CVVDP_PIXEL_FORMAT_RGB_UINT8, CVVDP_PIXEL_FORMAT_RGB_UINT8, src0, src1, w, true, is_hdr,
                                 u8_lut, data->srgb_u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, row_ref, row_dst, l0_r, l0_d, store_l0, ring);
     } else if (both_f32) {
         x = cvk_ingest_vec_loop(CVVDP_PIXEL_FORMAT_RGB_FLOAT, CVVDP_PIXEL_FORMAT_RGB_FLOAT, src0, src1, w, false, is_hdr,
@@ -226,6 +233,8 @@ static CV_NOINLINE void cvk_ingest_single_row(const CvvdpIngestTaskData* const d
                 if (ch == 0) direct = v1 < 0.5f * v0;
                 ring[6 * x + ch] = cvvdp_f32_to_ring(ch == 0 && direct ? -v0 : v0);
                 ring[6 * x + 3 + ch] = cvvdp_f32_to_ring(direct ? v1 : v1 - v0);
+                if (ch == 0 && CVVDP_RING_FP16 && is_hdr && direct)
+                    ring[6 * w + x] = cvvdp_f32_to_ring((v1 - cvvdp_ring_to_f32(ring[6 * x + 3])) * CVVDP_RESIDUAL_SCALE);
             }
             if (store_l0) {
                 data->dst_ref[ch][ro + x] = cvvdp_f32_to_ring(v0);
@@ -243,8 +252,9 @@ static CV_NOINLINE void cvk_temporal_row(const CvvdpIngestTaskData* const data,
 {
     const int w = data->width;
     const size_t off = (size_t)y * w;
+    const size_t row_off = cvvdp_history_pitch(w, data->is_hdr) * y;
     // Adjacent strips share input rows. Only their owner may write the ring.
-    cvvdp_ring_t* const current = owned ? data->current + 6 * off : halo;
+    cvvdp_ring_t* const current = owned ? data->current + row_off : halo;
     cvk_ingest_single_row(data, y, NULL, NULL, false, current);
     int x = 0;
 #if CVVDP_VLEN > 1
@@ -253,13 +263,16 @@ static CV_NOINLINE void cvk_temporal_row(const CvvdpIngestTaskData* const data,
         cv_vec sr[4] = {zero, zero, zero, zero}, sd[4] = {zero, zero, zero, zero};
         for (int k = 0; k < data->num_taps; k++) {
             const CvvdpTemporalTap* const tap = &data->taps[k];
-            const cvvdp_ring_t* const ref = (k == 0 ? current : tap->frame + 6 * off) + 6 * x;
+            const cvvdp_ring_t* const row = k == 0 ? current : tap->frame + row_off;
+            const cvvdp_ring_t* const ref = row + 6 * x;
             const cvvdp_ring_t* const dis = ref + 3 * CVVDP_VLEN;
             const cv_vec tag = cv_load_ring1(ref);
             for (int ch = 0; ch < 3; ch++) {
                 const cv_vec r = ch == 0 ? cv_abs(tag) : cv_load_ring1(ref + ch * CVVDP_VLEN);
-                const cv_vec d = cv_add(cv_load_ring1(dis + ch * CVVDP_VLEN),
-                                        ch == 0 ? cv_max(tag, zero) : cv_if_negative(tag, zero, r));
+                cv_vec d = cv_add(cv_load_ring1(dis + ch * CVVDP_VLEN),
+                                  ch == 0 ? cv_max(tag, zero) : cv_if_negative(tag, zero, r));
+                if (ch == 0 && data->is_hdr && cv_any_negative(tag))
+                    d = cv_fma_s(d, cv_load_ring1(row + 6 * w + x), 1.0f / CVVDP_RESIDUAL_SCALE);
                 sr[ch] = cv_fma_s(sr[ch], r, tap->weight[ch]);
                 sd[ch] = cv_fma_s(sd[ch], d, tap->weight[ch]);
                 if (ch == 0) {
@@ -283,13 +296,16 @@ static CV_NOINLINE void cvk_temporal_row(const CvvdpIngestTaskData* const data,
         float sr[4] = {0}, sd[4] = {0};
         for (int k = 0; k < data->num_taps; k++) {
             const CvvdpTemporalTap* const tap = &data->taps[k];
-            const cvvdp_ring_t* const ref = (k == 0 ? current : tap->frame + 6 * off) + 6 * x;
+            const cvvdp_ring_t* const row = k == 0 ? current : tap->frame + row_off;
+            const cvvdp_ring_t* const ref = row + 6 * x;
             const cvvdp_ring_t* const dis = ref + 3;
             const float tag = cvvdp_ring_to_f32(ref[0]);
             for (int ch = 0; ch < 4; ch++) {
                 const int po = ch == 3 ? 0 : ch;
                 const float r = po == 0 ? fabsf(tag) : cvvdp_ring_to_f32(ref[po]);
-                const float d = cvvdp_ring_to_f32(dis[po]) + (tag < 0 ? 0 : r);
+                float d = cvvdp_ring_to_f32(dis[po]) + (tag < 0 ? 0 : r);
+                if (po == 0 && CVVDP_RING_FP16 && data->is_hdr && tag < 0)
+                    d += cvvdp_ring_to_f32(row[6 * w + x]) / CVVDP_RESIDUAL_SCALE;
                 sr[ch] += r * tap->weight[ch];
                 sd[ch] += d * tap->weight[ch];
             }
@@ -309,6 +325,7 @@ static void cvk_ingest_rows(const CvvdpIngestTaskData* const data,
                             const int start, const int end, const int worker_id)
 {
     const int w = data->width, h = data->height, w1 = (w + 1) >> 1, h1 = (h + 1) >> 1;
+    const size_t pitch = cvvdp_history_pitch(w, data->is_hdr);
     // The first frame has no temporal history. Score it at image precision
     // while populating the ring for future frames.
     const bool filter = data->num_taps > 1;
@@ -319,7 +336,7 @@ static void cvk_ingest_rows(const CvvdpIngestTaskData* const data,
     if (!data->red_l1_ref[0]) {
         for (int y = 0; y < h; y++) {
             if (filter) cvk_temporal_row(data, y, true, rows, NULL);
-            else cvk_ingest_single_row(data, y, NULL, NULL, true, data->current ? data->current + (size_t)6 * y * w : NULL);
+            else cvk_ingest_single_row(data, y, NULL, NULL, true, data->current ? data->current + pitch * y : NULL);
         }
         return;
     }
@@ -341,7 +358,7 @@ static void cvk_ingest_rows(const CvvdpIngestTaskData* const data,
                 const bool owned = sy >= own_lo && sy < own_hi;
                 if (filter) cvk_temporal_row(data, y, owned, rows, (cvvdp_ring_t*)cur);
                 else {
-                    cvvdp_ring_t* const dst = owned && data->current ? data->current + (size_t)6 * y * w : NULL;
+                    cvvdp_ring_t* const dst = owned && data->current ? data->current + pitch * y : NULL;
                     cvk_ingest_single_row(data, y, rows, rows + nch, owned, dst);
                 }
                 for (int c = 0; c < 2 * nch; c++) cvk_reduce_h(rows[c], w, ring[c][slot], w1);

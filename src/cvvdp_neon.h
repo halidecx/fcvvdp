@@ -41,6 +41,7 @@ static inline cv_vec cv_abs(const cv_vec a) { return vabsq_f32(a); }
 static inline cv_vec cv_abd(const cv_vec a, const cv_vec b) { return vabdq_f32(a, b); }
 static inline float cv_hsum(const cv_vec a) { return vaddvq_f32(a); }
 
+static inline bool cv_any_negative(const cv_vec tag) { return vminvq_f32(tag) < 0; }
 static inline cv_vec cv_if_negative(const cv_vec tag, const cv_vec yes, const cv_vec no) {
     return vbslq_f32(vcltzq_f32(tag), yes, no);
 }

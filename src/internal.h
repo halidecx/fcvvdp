@@ -36,12 +36,7 @@
 #define CVVDP_NUM_CHANNELS 4 // number of color channels
 #define CVVDP_MAX_THREADS 32 // max thread cnt
 
-/* Use fp16 for temporal ring and L0 storage on aarch64 and x86-64 to halve DRAM
- * traffic. L0 stores each signal directly. The temporal ring normally stores
- * (ref, dis - ref) for small differences. When distorted luminance is less
- * than half the reference, store all three distorted channels directly and
- * tag the pixel by negating the otherwise nonnegative reference luminance.
- * Decode each tap before filtering since the tag can change between frames. */
+/* Use half precision for L0 and the temporal ring on AArch64 and x86-64. */
 #if defined(__aarch64__)
 typedef __fp16 cvvdp_ring_t;
 #define CVVDP_RING_FP16 1
@@ -157,8 +152,17 @@ typedef struct TemporalFilter {
     int size;
 } TemporalFilter;
 
+/* Store (ref, dis - ref) per pixel. Below half the reference luminance,
+ * store dis directly and tag it by negating reference Y. For these pixels
+ * FP16 can erase dark HDR flicker, so save the rounding error at the end
+ * of the row. Only tagged blocks access it. Sizes are in ring elements. */
+static inline size_t cvvdp_history_pitch(int width, bool hdr) {
+    return (size_t)width * (hdr && CVVDP_RING_FP16 ? 7 : 6);
+}
+
 typedef struct TemporalRingBuf {
-    int width, height, max_frames, num_frames, current_index;
+    size_t frame_size;
+    int max_frames, num_frames, current_index;
     cvvdp_ring_t* data;
     TemporalFilter filter;
 } TemporalRingBuf;

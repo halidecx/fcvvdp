@@ -609,6 +609,24 @@ test "HDR video preserves a near-black checkerboard against a bright reference" 
     }
 }
 
+test "dark HDR flicker survives temporal filtering" {
+    const side = 17; // Exercise SIMD blocks and the scalar tail.
+    const bright: [side * side * 3]f32 = @splat(10);
+    var dark: [bright.len]f32 = undefined;
+    const ref = makeCvvdpImage(&bright, side, side, 0, c.CVVDP_PIXEL_FORMAT_RGB_FLOAT, c.CVVDP_COLORSPACE_LINEAR);
+    var dis = ref;
+    dis.data = &dark;
+    var ctx: ?*c.FcvvdpCtx = null;
+    try std.testing.expect(c.cvvdp_create(side, side, 30, c.CVVDP_DISPLAY_STANDARD_HDR_LINEAR, 1, null, &ctx) == c.CVVDP_OK);
+    defer c.cvvdp_destroy(ctx);
+    var result: c.FcvvdpResult = undefined;
+    for (0..30) |i| {
+        @memset(&dark, if ((i / 3) % 2 == 0) 0.000499775 else 0.000500225);
+        try std.testing.expect(c.cvvdp_process_frame(ctx, &ref, &dis, &result) == c.CVVDP_OK);
+    }
+    try std.testing.expectApproxEqAbs(9.86301, result.jod, 0.005);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
