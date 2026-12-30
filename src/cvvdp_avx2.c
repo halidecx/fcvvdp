@@ -15,19 +15,3 @@
  * limitations under the License.
  */
 #include "cvvdp_avx2.h"
-
-const CvvdpSimdDispatch cvvdp_dispatch_avx2 = {
-    .apply_display           = cvvdp_apply_display_impl,
-    .rgb_to_xyz              = cvvdp_rgb_to_xyz_impl,
-    .xyz_to_dkl              = cvvdp_xyz_to_dkl_impl,
-    .compute_temporal_channels = cvvdp_compute_temporal_channels_impl,
-    .gauss_pyr_reduce        = cvvdp_gauss_pyr_reduce_impl,
-    .gauss_pyr_expand        = cvvdp_gauss_pyr_expand_impl,
-    .contrast                = cvvdp_contrast_impl,
-    .luma_contrast           = cvvdp_luma_contrast_impl,
-    .normalize               = cvvdp_normalize_impl,
-    .min_abs                 = cvvdp_min_abs_impl,
-    .blur_horizontal         = cvvdp_blur_horizontal_impl,
-    .blur_vertical           = cvvdp_blur_vertical_impl,
-    .baseband_diff           = cvvdp_baseband_diff_impl,
-};

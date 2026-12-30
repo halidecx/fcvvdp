@@ -41,6 +41,15 @@ static inline float flog10f(const float v) {
     return (e + f) * 0.30102999566f;
 }
 
+static inline int cvvdp_reflect(int x, const int size) {
+    if (size <= 1) return 0;
+    while (x < 0 || x >= size) {
+        if (x < 0) x = -x - 1;
+        if (x >= size) x = 2 * size - x - 2;
+    }
+    return x;
+}
+
 static inline float* cvvdp_alloc_float(const size_t count) {
     return (float*)calloc(count, sizeof(float));
 }

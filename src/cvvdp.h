@@ -135,7 +135,12 @@ typedef struct FcvvdpDisplayParams {
     bool is_hdr;
 } FcvvdpDisplayParams;
 
-/* Image descriptor */
+/* Interleaved RGB. Integer samples are decoded as sRGB and float samples
+ * must be finite linear RGB. The colorspace tag does not convert transfer
+ * functions. Data points to the first logical row. Use zero for packed
+ * rows or a signed byte stride with magnitude >= row size (negative for
+ * bottom-up storage). Data and stride must be sample-aligned. The caller
+ * supplies at least (height - 1) * abs(effective_stride) + row_size bytes. */
 typedef struct FcvvdpImage {
     int width, height, stride;
     const void* data;
@@ -148,7 +153,7 @@ typedef struct FcvvdpCtx FcvvdpCtx;
 
 /* Results */
 typedef struct FcvvdpResult {
-    // Just-Objectionable-Difference score (0-10)
+    // Just-Objectionable-Difference score (10 is best, severe distortions can score below zero)
     double jod;
 
     // Quality score (internal, before JOD transform)
@@ -156,11 +161,16 @@ typedef struct FcvvdpResult {
 } FcvvdpResult;
 
 /**
- * Create a new CVVDP context
+ * Create a new CVVDP context. Serialize operations on each context.
+ * Different contexts may be used concurrently. Each dimension must be in
+ * [1, INT_MAX/32] and the pixel count must be at most INT_MAX - 16.
+ * Custom displays need positive geometry and peak, contrast >= 1,
+ * nonnegative ambient light and reflectivity in [0,1]. Maximum PPD is 1e6.
+ * Peak + black + reflected luminance must not exceed 30000 cd/m^2.
  *
  * @param width         Image width in pixels
  * @param height        Image height in pixels
- * @param fps           Frames per second (use 0 for single images)
+ * @param fps           Finite frames per second in [0, 16384] (0 for images)
  * @param display_model Display model preset
  * @param threads       Number of worker threads
  * @param custom_params Custom display parameters (if CVVDP_DISPLAY_CUSTOM)
