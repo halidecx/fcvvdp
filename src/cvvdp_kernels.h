@@ -113,6 +113,19 @@ CV_INLINE void cvk_ingest_vec(const FcvvdpPixFmt fmt0, const FcvvdpPixFmt fmt1,
     }
 }
 
+/* Keep each vector's three channels adjacent in the ring so a temporal
+ * tap reads one contiguous block. The scalar tail uses one lane per block. */
+CV_INLINE void cvk_store_temporal(cvvdp_ring_t* const ref,
+                                  const cv_vec r[3], const cv_vec d[3])
+{
+    const cv_vec zero = cv_set1(0.0f);
+    const cv_vec tag = cv_sub(d[0], cv_mul_s(r[0], 0.5f));
+    for (int ch = 0; ch < 3; ch++) {
+        cv_store_ring1(ref + ch * CVVDP_VLEN, ch == 0 ? cv_if_negative(tag, cv_sub(zero, r[0]), r[0]) : r[ch]);
+        cv_store_ring1(ref + (3 + ch) * CVVDP_VLEN, cv_sub(d[ch], cv_if_negative(tag, zero, r[ch])));
+    }
+}
+
 CV_INLINE int cvk_ingest_vec_loop(const FcvvdpPixFmt fmt0, const FcvvdpPixFmt fmt1,
                                   const uint8_t* const src0, const uint8_t* const src1,
                                   const int w, const bool both_u8, const bool is_hdr,
@@ -121,10 +134,11 @@ CV_INLINE int cvk_ingest_vec_loop(const FcvvdpPixFmt fmt0, const FcvvdpPixFmt fm
                                   const cv_vec vexp, const cv_vec vsdr_s, const cv_vec voff,
                                   float* const row_ref[3], float* const row_dst[3],
                                   cvvdp_ring_t* const l0_r[3], cvvdp_ring_t* const l0_d[3],
-                                  const bool store_l0)
+                                  const bool store_l0, cvvdp_ring_t* const ring)
 {
     int x = 0;
-    for (; x + 2 * CVVDP_VLEN <= w; x += 2 * CVVDP_VLEN) {
+    const bool unroll = both_u8 || (fmt0 == CVVDP_PIXEL_FORMAT_RGB_FLOAT && fmt1 == CVVDP_PIXEL_FORMAT_RGB_FLOAT);
+    for (; !ring && unroll && x + 2 * CVVDP_VLEN <= w; x += 2 * CVVDP_VLEN) {
         cv_vec a0[3], a1[3], b0[3], b1[3];
         cvk_ingest_vec(fmt0, fmt1, src0, src1, x, both_u8, is_hdr, u8_lut, u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, a0, a1);
         cvk_ingest_vec(fmt0, fmt1, src0, src1, x + CVVDP_VLEN, both_u8, is_hdr, u8_lut, u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, b0, b1);
@@ -135,16 +149,17 @@ CV_INLINE int cvk_ingest_vec_loop(const FcvvdpPixFmt fmt0, const FcvvdpPixFmt fm
             }
             if (store_l0) {
                 cv_store_ring2(l0_r[ch] + x, a0[ch], b0[ch]);
-                cv_store_ring2(l0_d[ch] + x, cv_sub(a1[ch], a0[ch]), cv_sub(b1[ch], b0[ch]));
+                cv_store_ring2(l0_d[ch] + x, a1[ch], b1[ch]);
             }
         }
     }
     for (; x + CVVDP_VLEN <= w; x += CVVDP_VLEN) {
         cv_vec a0[3], a1[3];
         cvk_ingest_vec(fmt0, fmt1, src0, src1, x, both_u8, is_hdr, u8_lut, u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, a0, a1);
+        if (ring) cvk_store_temporal(ring + 6 * x, a0, a1);
         for (int ch = 0; ch < 3; ch++) {
             if (row_ref) { cv_store(row_ref[ch] + x, a0[ch]); cv_store(row_dst[ch] + x, a1[ch]); }
-            if (store_l0) { cv_store_ring1(l0_r[ch] + x, a0[ch]); cv_store_ring1(l0_d[ch] + x, cv_sub(a1[ch], a0[ch])); }
+            if (store_l0) { cv_store_ring1(l0_r[ch] + x, a0[ch]); cv_store_ring1(l0_d[ch] + x, a1[ch]); }
         }
     }
     return x;
@@ -152,25 +167,27 @@ CV_INLINE int cvk_ingest_vec_loop(const FcvvdpPixFmt fmt0, const FcvvdpPixFmt fm
 #endif
 
 static CV_NOINLINE void cvk_ingest_single_row(const CvvdpIngestTaskData* const data, const int y,
-                                              float* const row_ref[3], float* const row_dst[3], const bool store_l0)
+                                              float* const row_ref[3], float* const row_dst[3], const bool store_l0,
+                                              cvvdp_ring_t* const ring)
 {
     const int w = data->width;
     const float Y_peak = data->display->max_luminance, Y_black = data->display->black_level;
     const float offset = Y_black + data->display->refl_level, exposure = data->display->exposure;
     const float sdr_scale = Y_peak - Y_black, hdr_min = fmaxf(0.005f, Y_black), hdr_scale = 100.0f * exposure;
-    const bool is_hdr = data->is_hdr, to_ring = data->write_to_ring;
+    const bool is_hdr = data->is_hdr;
     const FcvvdpPixFmt fmt0 = data->img[0]->format, fmt1 = data->img[1]->format;
     const bool both_u8 = (fmt0 == CVVDP_PIXEL_FORMAT_RGB_UINT8 && fmt1 == CVVDP_PIXEL_FORMAT_RGB_UINT8);
-    const bool both_f32 = (fmt0 == CVVDP_PIXEL_FORMAT_RGB_FLOAT && fmt1 == CVVDP_PIXEL_FORMAT_RGB_FLOAT);
     const uint8_t* const src0 = (const uint8_t*)data->img[0]->data + (size_t)y * data->stride[0];
     const uint8_t* const src1 = (const uint8_t*)data->img[1]->data + (size_t)y * data->stride[1];
     const size_t ro = (size_t)y * w;
-    cvvdp_ring_t* const l0_r[3] = { (to_ring ? data->ring_y[0] : data->dst_ref[0]) + ro,
-                                    (to_ring ? data->ring_rg[0] : data->dst_ref[1]) + ro,
-                                    (to_ring ? data->ring_yv[0] : data->dst_ref[2]) + ro };
-    cvvdp_ring_t* const l0_d[3] = { (to_ring ? data->ring_y[1] : data->dst_del[0]) + ro,
-                                    (to_ring ? data->ring_rg[1] : data->dst_del[1]) + ro,
-                                    (to_ring ? data->ring_yv[1] : data->dst_del[2]) + ro };
+#if CVVDP_VLEN > 1
+    const bool both_f32 = (fmt0 == CVVDP_PIXEL_FORMAT_RGB_FLOAT && fmt1 == CVVDP_PIXEL_FORMAT_RGB_FLOAT);
+    cvvdp_ring_t* l0_r[3], *l0_d[3];
+    for (int ch = 0; ch < 3; ch++) {
+        l0_r[ch] = data->dst_ref[ch] + ro;
+        l0_d[ch] = data->dst_dis[ch] + ro;
+    }
+#endif
     const float* const u8_lut = both_u8 ? data->disp_u8_lut : data->srgb_u8_lut;
 
     int x = 0;
@@ -179,19 +196,13 @@ static CV_NOINLINE void cvk_ingest_single_row(const CvvdpIngestTaskData* const d
     const cv_vec vhdr_m = cv_set1(hdr_min), vpeak = cv_set1(Y_peak), voff = cv_set1(offset);
     if (both_u8) {
         x = cvk_ingest_vec_loop(CVVDP_PIXEL_FORMAT_RGB_UINT8, CVVDP_PIXEL_FORMAT_RGB_UINT8, src0, src1, w, true, false,
-                                u8_lut, data->srgb_u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, row_ref, row_dst, l0_r, l0_d, store_l0);
+                                u8_lut, data->srgb_u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, row_ref, row_dst, l0_r, l0_d, store_l0, ring);
     } else if (both_f32) {
         x = cvk_ingest_vec_loop(CVVDP_PIXEL_FORMAT_RGB_FLOAT, CVVDP_PIXEL_FORMAT_RGB_FLOAT, src0, src1, w, false, is_hdr,
-                                u8_lut, data->srgb_u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, row_ref, row_dst, l0_r, l0_d, store_l0);
+                                u8_lut, data->srgb_u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, row_ref, row_dst, l0_r, l0_d, store_l0, ring);
     } else {
-        for (; x + CVVDP_VLEN <= w; x += CVVDP_VLEN) {
-            cv_vec a0[3], a1[3];
-            cvk_ingest_vec(fmt0, fmt1, src0, src1, x, false, is_hdr, u8_lut, data->srgb_u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, a0, a1);
-            for (int ch = 0; ch < 3; ch++) {
-                if (row_ref) { cv_store(row_ref[ch] + x, a0[ch]); cv_store(row_dst[ch] + x, a1[ch]); }
-                if (store_l0) { cv_store_ring1(l0_r[ch] + x, a0[ch]); cv_store_ring1(l0_d[ch] + x, cv_sub(a1[ch], a0[ch])); }
-            }
-        }
+        x = cvk_ingest_vec_loop(fmt0, fmt1, src0, src1, w, false, is_hdr,
+                                u8_lut, data->srgb_u16_lut, vhdr_s, vhdr_m, vpeak, vexp, vsdr_s, voff, row_ref, row_dst, l0_r, l0_d, store_l0, ring);
     }
 #endif
     CV_NO_UNROLL
@@ -205,12 +216,91 @@ static CV_NOINLINE void cvk_ingest_single_row(const CvvdpIngestTaskData* const d
                 c1[k] = is_hdr ? (fmaxf(hdr_min, fminf(Y_peak, c1[k] * hdr_scale)) + offset) : (fclip(c1[k] * exposure, 0.0f, 1.0f) * sdr_scale + offset);
             }
         }
+        bool direct = false;
         for (int ch = 0; ch < 3; ch++) {
             const float* const m = CVVDP_RGB_TO_DKL + ch * 3;
             const float v0 = m[0] * c0[0] + m[1] * c0[1] + m[2] * c0[2];
             const float v1 = m[0] * c1[0] + m[1] * c1[1] + m[2] * c1[2];
             if (row_ref) { row_ref[ch][x] = v0; row_dst[ch][x] = v1; }
-            if (store_l0) { l0_r[ch][x] = cvvdp_f32_to_ring(v0); l0_d[ch][x] = cvvdp_f32_to_ring(v1 - v0); }
+            if (ring) {
+                if (ch == 0) direct = v1 < 0.5f * v0;
+                ring[6 * x + ch] = cvvdp_f32_to_ring(ch == 0 && direct ? -v0 : v0);
+                ring[6 * x + 3 + ch] = cvvdp_f32_to_ring(direct ? v1 : v1 - v0);
+            }
+            if (store_l0) {
+                data->dst_ref[ch][ro + x] = cvvdp_f32_to_ring(v0);
+                data->dst_dis[ch][ro + x] = cvvdp_f32_to_ring(v1);
+            }
+        }
+    }
+}
+
+/* Filter all channels together so each tap's luminance tag is read once.
+ * Rows 0..3 are reference Y, RG, YV, transient Y, followed by distorted. */
+static CV_NOINLINE void cvk_temporal_row(const CvvdpIngestTaskData* const data,
+                                         const int y, const bool owned, float* const rows[8],
+                                         cvvdp_ring_t* const halo)
+{
+    const int w = data->width;
+    const size_t off = (size_t)y * w;
+    // Adjacent strips share input rows. Only their owner may write the ring.
+    cvvdp_ring_t* const current = owned ? data->current + 6 * off : halo;
+    cvk_ingest_single_row(data, y, NULL, NULL, false, current);
+    int x = 0;
+#if CVVDP_VLEN > 1
+    const cv_vec zero = cv_set1(0.0f);
+    for (; x + CVVDP_VLEN <= w; x += CVVDP_VLEN) {
+        cv_vec sr[4] = {zero, zero, zero, zero}, sd[4] = {zero, zero, zero, zero};
+        for (int k = 0; k < data->num_taps; k++) {
+            const CvvdpTemporalTap* const tap = &data->taps[k];
+            const cvvdp_ring_t* const ref = (k == 0 ? current : tap->frame + 6 * off) + 6 * x;
+            const cvvdp_ring_t* const dis = ref + 3 * CVVDP_VLEN;
+            const cv_vec tag = cv_load_ring1(ref);
+            for (int ch = 0; ch < 3; ch++) {
+                const cv_vec r = ch == 0 ? cv_abs(tag) : cv_load_ring1(ref + ch * CVVDP_VLEN);
+                const cv_vec d = cv_add(cv_load_ring1(dis + ch * CVVDP_VLEN),
+                                        ch == 0 ? cv_max(tag, zero) : cv_if_negative(tag, zero, r));
+                sr[ch] = cv_fma_s(sr[ch], r, tap->weight[ch]);
+                sd[ch] = cv_fma_s(sd[ch], d, tap->weight[ch]);
+                if (ch == 0) {
+                    sr[3] = cv_fma_s(sr[3], r, tap->weight[3]);
+                    sd[3] = cv_fma_s(sd[3], d, tap->weight[3]);
+                }
+            }
+        }
+        for (int ch = 0; ch < 4; ch++) {
+            if (owned) {
+                cv_store_ring1(data->dst_ref[ch] + off + x, sr[ch]);
+                cv_store_ring1(data->dst_dis[ch] + off + x, sd[ch]);
+            }
+            cv_store(rows[ch] + x, sr[ch]);
+            cv_store(rows[4 + ch] + x, sd[ch]);
+        }
+    }
+#endif
+    CV_NO_UNROLL
+    for (; x < w; x++) {
+        float sr[4] = {0}, sd[4] = {0};
+        for (int k = 0; k < data->num_taps; k++) {
+            const CvvdpTemporalTap* const tap = &data->taps[k];
+            const cvvdp_ring_t* const ref = (k == 0 ? current : tap->frame + 6 * off) + 6 * x;
+            const cvvdp_ring_t* const dis = ref + 3;
+            const float tag = cvvdp_ring_to_f32(ref[0]);
+            for (int ch = 0; ch < 4; ch++) {
+                const int po = ch == 3 ? 0 : ch;
+                const float r = po == 0 ? fabsf(tag) : cvvdp_ring_to_f32(ref[po]);
+                const float d = cvvdp_ring_to_f32(dis[po]) + (tag < 0 ? 0 : r);
+                sr[ch] += r * tap->weight[ch];
+                sd[ch] += d * tap->weight[ch];
+            }
+        }
+        for (int ch = 0; ch < 4; ch++) {
+            if (owned) {
+                data->dst_ref[ch][off + x] = cvvdp_f32_to_ring(sr[ch]);
+                data->dst_dis[ch][off + x] = cvvdp_f32_to_ring(sd[ch]);
+            }
+            rows[ch][x] = sr[ch];
+            rows[4 + ch][x] = sd[ch];
         }
     }
 }
@@ -218,261 +308,27 @@ static CV_NOINLINE void cvk_ingest_single_row(const CvvdpIngestTaskData* const d
 static void cvk_ingest_rows(const CvvdpIngestTaskData* const data,
                             const int start, const int end, const int worker_id)
 {
-    if (data->write_to_ring || !data->red_l1_ref[0]) {
-        for (int y = start; y < end; y++) cvk_ingest_single_row(data, y, NULL, NULL, true);
-        return;
-    }
     const int w = data->width, h = data->height, w1 = (w + 1) >> 1, h1 = (h + 1) >> 1;
+    // The first frame has no temporal history. Score it at image precision
+    // while populating the ring for future frames.
+    const bool filter = data->num_taps > 1;
+    const int nch = filter ? 4 : 3;
     float* cur = data->worker_scratch[worker_id];
-    float* row_ref[3] = { cur, cur + w, cur + 2 * w }; cur += 3 * w;
-    float* row_dst[3] = { cur, cur + w, cur + 2 * w }; cur += 3 * w;
-    float* ring_ref[3][5], *ring_dst[3][5];
-    for (int ch = 0; ch < 3; ch++) {
-        for (int k = 0; k < 5; k++) { ring_ref[ch][k] = cur; cur += w1; }
-        for (int k = 0; k < 5; k++) { ring_dst[ch][k] = cur; cur += w1; }
-    }
-    for (int sid = start; sid < end; sid++) {
-        const int dy_start = cvvdp_strip_boundary(sid, h1, data->num_strips);
-        const int dy_end = cvvdp_strip_boundary(sid + 1, h1, data->num_strips);
-        if (dy_start >= dy_end) continue;
-        const int own_lo = dy_start << 1, own_hi = imin(h, dy_end << 1);
-        int base = 0;
-        for (int dy = dy_start; dy < dy_end; dy++) {
-            const int n_add = (dy == dy_start) ? 5 : 2;
-            const int r0_sy = (dy == dy_start) ? ((dy_start << 1) - 2) : ((dy << 1) + 1);
-            for (int step = 0; step < n_add; step++) {
-                const int raw_sy = r0_sy + step, slot = (dy == dy_start) ? step : base;
-                cvk_ingest_single_row(data, cvvdp_reflect(raw_sy, h), row_ref, row_dst, raw_sy >= own_lo && raw_sy < own_hi);
-                for (int ch = 0; ch < 3; ch++) {
-                    cvk_reduce_h(row_ref[ch], w, ring_ref[ch][slot], w1);
-                    cvk_reduce_h(row_dst[ch], w, ring_dst[ch][slot], w1);
-                }
-                if (dy > dy_start) base = (base + 1) % 5;
-            }
-            for (int ch = 0; ch < 3; ch++) {
-                cvk_reduce_v_ring(ring_ref[ch], base, data->red_l1_ref[ch] + (size_t)dy * w1, w1);
-                cvk_reduce_v_ring(ring_dst[ch], base, data->red_l1_dst[ch] + (size_t)dy * w1, w1);
-            }
-        }
-    }
-}
-
-static CV_NOINLINE void cvk_temporal_fir1(
-    const cvvdp_ring_t* const* const frames, const size_t src_off,
-    const float* const w0, const int num_taps, const int w,
-    const bool owned, const bool accum,
-    float* const row_a, cvvdp_ring_t* const out_a)
-{
-    int x = 0;
-#if CVVDP_VLEN >= 4
-    for (; x + 4 * CVVDP_VLEN <= w; x += 4 * CVVDP_VLEN) {
-        cv_vec v0, v1, v2, v3;
-        cv_load_ring2(frames[0] + src_off + x, &v0, &v1);
-        cv_load_ring2(frames[0] + src_off + x + 2 * CVVDP_VLEN, &v2, &v3);
-        cv_vec a0 = cv_mul_s(v0, w0[0]), a1 = cv_mul_s(v1, w0[0]), a2 = cv_mul_s(v2, w0[0]), a3 = cv_mul_s(v3, w0[0]);
-        for (int k = 1; k < num_taps; k++) {
-            const float wk = w0[k];
-            cv_load_ring2(frames[k] + src_off + x, &v0, &v1);
-            cv_load_ring2(frames[k] + src_off + x + 2 * CVVDP_VLEN, &v2, &v3);
-            a0 = cv_fma_s(a0, v0, wk); a1 = cv_fma_s(a1, v1, wk);
-            a2 = cv_fma_s(a2, v2, wk); a3 = cv_fma_s(a3, v3, wk);
-        }
-        if (owned) { cv_store_ring2(out_a + x, a0, a1); cv_store_ring2(out_a + x + 2 * CVVDP_VLEN, a2, a3); }
-        if (accum) {
-            a0 = cv_add(cv_load(row_a + x), a0);                  a1 = cv_add(cv_load(row_a + x + CVVDP_VLEN), a1);
-            a2 = cv_add(cv_load(row_a + x + 2 * CVVDP_VLEN), a2); a3 = cv_add(cv_load(row_a + x + 3 * CVVDP_VLEN), a3);
-        }
-        cv_store(row_a + x, a0);                  cv_store(row_a + x + CVVDP_VLEN, a1);
-        cv_store(row_a + x + 2 * CVVDP_VLEN, a2); cv_store(row_a + x + 3 * CVVDP_VLEN, a3);
-    }
-#endif
-#if CVVDP_VLEN > 1
-    for (; x + 2 * CVVDP_VLEN <= w; x += 2 * CVVDP_VLEN) {
-        cv_vec v0, v1;
-        cv_load_ring2(frames[0] + src_off + x, &v0, &v1);
-        cv_vec a0 = cv_mul_s(v0, w0[0]), a1 = cv_mul_s(v1, w0[0]);
-        for (int k = 1; k < num_taps; k++) {
-            cv_load_ring2(frames[k] + src_off + x, &v0, &v1);
-            a0 = cv_fma_s(a0, v0, w0[k]); a1 = cv_fma_s(a1, v1, w0[k]);
-        }
-        if (owned) cv_store_ring2(out_a + x, a0, a1);
-        if (accum) { a0 = cv_add(cv_load(row_a + x), a0); a1 = cv_add(cv_load(row_a + x + CVVDP_VLEN), a1); }
-        cv_store(row_a + x, a0); cv_store(row_a + x + CVVDP_VLEN, a1);
-    }
-#endif
-    for (; x < w; x++) {
-        float sa = cvvdp_ring_to_f32(frames[0][src_off + x]) * w0[0];
-        for (int k = 1; k < num_taps; k++) sa += cvvdp_ring_to_f32(frames[k][src_off + x]) * w0[k];
-        if (owned) out_a[x] = cvvdp_f32_to_ring(sa);
-        row_a[x] = accum ? (row_a[x] + sa) : sa;
-    }
-}
-
-static CV_NOINLINE void cvk_temporal_fir2(
-    const cvvdp_ring_t* const* const frames, const size_t src_off,
-    const float* const w0, const float* const w1, const int num_taps, const int w,
-    const bool owned, const bool accum,
-    float* const row_a, float* const row_b, cvvdp_ring_t* const out_a, cvvdp_ring_t* const out_b)
-{
-    int x = 0;
-#if CVVDP_VLEN >= 4
-    for (; x + 4 * CVVDP_VLEN <= w; x += 4 * CVVDP_VLEN) {
-        cv_vec v0, v1, v2, v3;
-        cv_load_ring2(frames[0] + src_off + x, &v0, &v1);
-        cv_load_ring2(frames[0] + src_off + x + 2 * CVVDP_VLEN, &v2, &v3);
-        const float w00 = w0[0], w10 = w1[0];
-        cv_vec a0 = cv_mul_s(v0, w00), a1 = cv_mul_s(v1, w00), a2 = cv_mul_s(v2, w00), a3 = cv_mul_s(v3, w00);
-        cv_vec b0 = cv_mul_s(v0, w10), b1 = cv_mul_s(v1, w10), b2 = cv_mul_s(v2, w10), b3 = cv_mul_s(v3, w10);
-        for (int k = 1; k < num_taps; k++) {
-            const float wk0 = w0[k], wk1 = w1[k];
-            cv_load_ring2(frames[k] + src_off + x, &v0, &v1);
-            a0 = cv_fma_s(a0, v0, wk0); a1 = cv_fma_s(a1, v1, wk0);
-            b0 = cv_fma_s(b0, v0, wk1); b1 = cv_fma_s(b1, v1, wk1);
-            cv_load_ring2(frames[k] + src_off + x + 2 * CVVDP_VLEN, &v2, &v3);
-            a2 = cv_fma_s(a2, v2, wk0); a3 = cv_fma_s(a3, v3, wk0);
-            b2 = cv_fma_s(b2, v2, wk1); b3 = cv_fma_s(b3, v3, wk1);
-        }
-        if (owned) {
-            cv_store_ring2(out_a + x, a0, a1); cv_store_ring2(out_a + x + 2 * CVVDP_VLEN, a2, a3);
-            cv_store_ring2(out_b + x, b0, b1); cv_store_ring2(out_b + x + 2 * CVVDP_VLEN, b2, b3);
-        }
-        if (accum) {
-            a0 = cv_add(cv_load(row_a + x), a0);                  a1 = cv_add(cv_load(row_a + x + CVVDP_VLEN), a1);
-            a2 = cv_add(cv_load(row_a + x + 2 * CVVDP_VLEN), a2); a3 = cv_add(cv_load(row_a + x + 3 * CVVDP_VLEN), a3);
-            b0 = cv_add(cv_load(row_b + x), b0);                  b1 = cv_add(cv_load(row_b + x + CVVDP_VLEN), b1);
-            b2 = cv_add(cv_load(row_b + x + 2 * CVVDP_VLEN), b2); b3 = cv_add(cv_load(row_b + x + 3 * CVVDP_VLEN), b3);
-        }
-        cv_store(row_a + x, a0);                  cv_store(row_a + x + CVVDP_VLEN, a1);
-        cv_store(row_a + x + 2 * CVVDP_VLEN, a2); cv_store(row_a + x + 3 * CVVDP_VLEN, a3);
-        cv_store(row_b + x, b0);                  cv_store(row_b + x + CVVDP_VLEN, b1);
-        cv_store(row_b + x + 2 * CVVDP_VLEN, b2); cv_store(row_b + x + 3 * CVVDP_VLEN, b3);
-    }
-#endif
-#if CVVDP_VLEN > 1
-    for (; x + 2 * CVVDP_VLEN <= w; x += 2 * CVVDP_VLEN) {
-        cv_vec v0, v1;
-        cv_load_ring2(frames[0] + src_off + x, &v0, &v1);
-        cv_vec a0 = cv_mul_s(v0, w0[0]), a1 = cv_mul_s(v1, w0[0]);
-        cv_vec b0 = cv_mul_s(v0, w1[0]), b1 = cv_mul_s(v1, w1[0]);
-        for (int k = 1; k < num_taps; k++) {
-            cv_load_ring2(frames[k] + src_off + x, &v0, &v1);
-            a0 = cv_fma_s(a0, v0, w0[k]); a1 = cv_fma_s(a1, v1, w0[k]);
-            b0 = cv_fma_s(b0, v0, w1[k]); b1 = cv_fma_s(b1, v1, w1[k]);
-        }
-        if (owned) { cv_store_ring2(out_a + x, a0, a1); cv_store_ring2(out_b + x, b0, b1); }
-        if (accum) {
-            a0 = cv_add(cv_load(row_a + x), a0); a1 = cv_add(cv_load(row_a + x + CVVDP_VLEN), a1);
-            b0 = cv_add(cv_load(row_b + x), b0); b1 = cv_add(cv_load(row_b + x + CVVDP_VLEN), b1);
-        }
-        cv_store(row_a + x, a0); cv_store(row_a + x + CVVDP_VLEN, a1);
-        cv_store(row_b + x, b0); cv_store(row_b + x + CVVDP_VLEN, b1);
-    }
-#endif
-    for (; x < w; x++) {
-        const float v0 = cvvdp_ring_to_f32(frames[0][src_off + x]);
-        float sa = v0 * w0[0], sb = v0 * w1[0];
-        for (int k = 1; k < num_taps; k++) {
-            const float v = cvvdp_ring_to_f32(frames[k][src_off + x]);
-            sa += v * w0[k]; sb += v * w1[k];
-        }
-        if (owned) { out_a[x] = cvvdp_f32_to_ring(sa); out_b[x] = cvvdp_f32_to_ring(sb); }
-        row_a[x] = accum ? (row_a[x] + sa) : sa;
-        row_b[x] = accum ? (row_b[x] + sb) : sb;
-    }
-}
-
-static inline void cvk_temporal_row(
-    const CvvdpTemporalPlaneTaskData* const data,
-    const int plane, const int raw_sy, const int own_lo, const int own_hi,
-    float* const row_a, float* const row_b,
-    float* const h0, float* const h1, float* const h2, float* const h3)
-{
-    const int w = data->width, h = data->height, w1 = (w + 1) >> 1;
-    const size_t row_off = (size_t)cvvdp_reflect(raw_sy, h) * w;
-    const size_t src_off = (size_t)plane * data->plane_size + row_off;
-    const bool owned = (raw_sy >= own_lo && raw_sy < own_hi);
-
-    if (plane == 0 && !data->compute_trans) {
-        int x = 0;
-#if CVVDP_VLEN > 1
-        const cv_vec vz = cv_set1(0.0f);
-        for (; x + 2 * CVVDP_VLEN <= w; x += 2 * CVVDP_VLEN) {
-            cv_vec r0, r1, d0, d1;
-            cv_load_ring2(data->frames_ref[0] + row_off + x, &r0, &r1);
-            cv_load_ring2(data->frames_del[0] + row_off + x, &d0, &d1);
-            cv_store(row_a + x, r0); cv_store(row_a + x + CVVDP_VLEN, r1);
-            cv_store(row_b + x, cv_add(r0, d0)); cv_store(row_b + x + CVVDP_VLEN, cv_add(r1, d1));
-            if (owned) {
-                cv_store_ring2(data->out_ref[0] + row_off + x, r0, r1);
-                cv_store_ring2(data->out_del[0] + row_off + x, d0, d1);
-                cv_store_ring2(data->out_ref[3] + row_off + x, vz, vz);
-                cv_store_ring2(data->out_del[3] + row_off + x, vz, vz);
-            }
-        }
-#endif
-        for (; x < w; x++) {
-            const float r = cvvdp_ring_to_f32(data->frames_ref[0][row_off + x]), d = cvvdp_ring_to_f32(data->frames_del[0][row_off + x]);
-            row_a[x] = r; row_b[x] = r + d;
-            if (owned) {
-                data->out_ref[0][row_off + x] = cvvdp_f32_to_ring(r); data->out_del[0][row_off + x] = cvvdp_f32_to_ring(d);
-                data->out_ref[3][row_off + x] = cvvdp_f32_to_ring(0.0f); data->out_del[3][row_off + x] = cvvdp_f32_to_ring(0.0f);
-            }
-        }
-        cvk_reduce_h(row_a, w, h0, w1); cvk_reduce_h(row_b, w, h2, w1);
-        return;
-    }
-
-    if (plane == 0) {
-        cvk_temporal_fir2(data->frames_ref, src_off, data->w_y, data->w_yt, data->num_taps, w, owned, false, row_a, row_b, data->out_ref[0] + row_off, data->out_ref[3] + row_off);
-        cvk_reduce_h(row_a, w, h0, w1); cvk_reduce_h(row_b, w, h1, w1);
-        cvk_temporal_fir2(data->frames_del, src_off, data->w_y, data->w_yt, data->num_taps, w, owned, true, row_a, row_b, data->out_del[0] + row_off, data->out_del[3] + row_off);
-        cvk_reduce_h(row_a, w, h2, w1); cvk_reduce_h(row_b, w, h3, w1);
-    } else {
-        const float* const wt = (plane == 1) ? data->w_rg : data->w_yv;
-        cvk_temporal_fir1(data->frames_ref, src_off, wt, data->num_taps, w, owned, false, row_a, data->out_ref[plane] + row_off);
-        cvk_reduce_h(row_a, w, h0, w1);
-        cvk_temporal_fir1(data->frames_del, src_off, wt, data->num_taps, w, owned, true, row_a, data->out_del[plane] + row_off);
-        cvk_reduce_h(row_a, w, h2, w1);
-    }
-}
-
-static void cvk_temporal_plane_chunk(const CvvdpTemporalPlaneTaskData* const data,
-                                     const int start, const int end, const int worker_id)
-{
-    const int w = data->width, h = data->height, w1 = (w + 1) >> 1, h1 = (h + 1) >> 1;
+    float* rows[8], *ring[8][5];
+    for (int c = 0; c < 2 * nch; c++) { rows[c] = cur; cur += w; }
     if (!data->red_l1_ref[0]) {
-        const size_t ps = data->plane_size;
-        const float* const wts[4] = { data->w_y, data->w_rg, data->w_yv, data->w_yt };
-        for (size_t i = 0; i < ps; i++) {
-            for (int ch = 0; ch < 4; ch++) {
-                float sr = 0, sd = 0;
-                const size_t po = (ch == 3 ? 0 : (size_t)ch * ps) + i;
-                if (ch < 3 || data->compute_trans)
-                    for (int k = 0; k < data->num_taps; k++) {
-                        sr += cvvdp_ring_to_f32(data->frames_ref[k][po]) * wts[ch][k];
-                        sd += cvvdp_ring_to_f32(data->frames_del[k][po]) * wts[ch][k];
-                    }
-                data->out_ref[ch][i] = cvvdp_f32_to_ring(sr);
-                data->out_del[ch][i] = cvvdp_f32_to_ring(sd);
-            }
+        for (int y = 0; y < h; y++) {
+            if (filter) cvk_temporal_row(data, y, true, rows, NULL);
+            else cvk_ingest_single_row(data, y, NULL, NULL, true, data->current ? data->current + (size_t)6 * y * w : NULL);
         }
         return;
     }
-
-    float* cur = data->worker_scratch[worker_id];
-    float* const row_a = cur; cur += w;
-    float* const row_b = cur; cur += w;
-    float* ring[4][5];
-    for (int c = 0; c < 4; c++)
+    for (int c = 0; c < 2 * nch; c++)
         for (int k = 0; k < 5; k++) { ring[c][k] = cur; cur += w1; }
 
     for (int tid = start; tid < end; tid++) {
-        const int plane = (tid < data->strips_p0) ? 0 : (tid < data->strips_p0 + data->strips_p12 ? 1 : 2);
-        const int sid = (plane == 0) ? tid : (plane == 1 ? tid - data->strips_p0 : tid - data->strips_p0 - data->strips_p12);
-        const int nstrips = (plane == 0) ? data->strips_p0 : data->strips_p12;
-        const int dy_start = cvvdp_strip_boundary(sid, h1, nstrips);
-        const int dy_end = cvvdp_strip_boundary(sid + 1, h1, nstrips);
-        if (dy_start >= dy_end) continue;
+        const int dy_start = cvvdp_strip_boundary(tid, h1, data->num_strips);
+        const int dy_end = cvvdp_strip_boundary(tid + 1, h1, data->num_strips);
         const int own_lo = dy_start << 1, own_hi = imin(h, dy_end << 1);
         int base = 0;
         for (int dy = dy_start; dy < dy_end; dy++) {
@@ -480,20 +336,20 @@ static void cvk_temporal_plane_chunk(const CvvdpTemporalPlaneTaskData* const dat
             const int r0_sy = (dy == dy_start) ? ((dy_start << 1) - 2) : ((dy << 1) + 1);
             for (int step = 0; step < n_add; step++) {
                 const int slot = (dy == dy_start) ? step : base;
-                cvk_temporal_row(data, plane, r0_sy + step, own_lo, own_hi, row_a, row_b,
-                                 ring[0][slot], ring[1][slot], ring[2][slot], ring[3][slot]);
+                const int sy = r0_sy + step;
+                const int y = cvvdp_reflect(sy, h);
+                const bool owned = sy >= own_lo && sy < own_hi;
+                if (filter) cvk_temporal_row(data, y, owned, rows, (cvvdp_ring_t*)cur);
+                else {
+                    cvvdp_ring_t* const dst = owned && data->current ? data->current + (size_t)6 * y * w : NULL;
+                    cvk_ingest_single_row(data, y, rows, rows + nch, owned, dst);
+                }
+                for (int c = 0; c < 2 * nch; c++) cvk_reduce_h(rows[c], w, ring[c][slot], w1);
                 if (dy > dy_start) base = (base + 1) % 5;
             }
-            cvk_reduce_v_ring(ring[0], base, data->red_l1_ref[plane] + (size_t)dy * w1, w1);
-            cvk_reduce_v_ring(ring[2], base, data->red_l1_dst[plane] + (size_t)dy * w1, w1);
-            if (plane == 0) {
-                if (data->compute_trans) {
-                    cvk_reduce_v_ring(ring[1], base, data->red_l1_ref[3] + (size_t)dy * w1, w1);
-                    cvk_reduce_v_ring(ring[3], base, data->red_l1_dst[3] + (size_t)dy * w1, w1);
-                } else {
-                    memset(data->red_l1_ref[3] + (size_t)dy * w1, 0, (size_t)w1 * sizeof(float));
-                    memset(data->red_l1_dst[3] + (size_t)dy * w1, 0, (size_t)w1 * sizeof(float));
-                }
+            for (int ch = 0; ch < nch; ch++) {
+                cvk_reduce_v_ring(ring[ch], base, data->red_l1_ref[ch] + (size_t)dy * w1, w1);
+                cvk_reduce_v_ring(ring[nch + ch], base, data->red_l1_dst[ch] + (size_t)dy * w1, w1);
             }
         }
     }
@@ -664,7 +520,7 @@ CV_INLINE void cvk_produce_ch(const CvkTile* const t, const int sub, const int p
     const float* const sr = is_l0 ? NULL : (data->src_ref[ch] + off);
     const float* const sd = is_l0 ? NULL : (data->src_dst[ch] + off);
     const cvvdp_ring_t* const sr_h = is_l0 ? (data->src_ref_l0[ch] + off) : NULL;
-    const cvvdp_ring_t* const sd_h = is_l0 ? (data->src_del_l0[ch] + off) : NULL;
+    const cvvdp_ring_t* const sd_h = is_l0 ? (data->src_dis_l0[ch] + off) : NULL;
     float* const df = keep_diff ? (t->diff_ring[ch] + (size_t)(py % t->diff_slots) * t->tile_stride) : t->dummy_diff;
     float* const ma = t->tmp_ma[ch];
     float* const inv_lb_ref = t->inv_lb_ref, *const inv_lb_dst = t->inv_lb_dst;
@@ -678,9 +534,7 @@ CV_INLINE void cvk_produce_ch(const CvkTile* const t, const int sub, const int p
         for (; x + 2 * CVVDP_VLEN <= hw; x += 2 * CVVDP_VLEN) {
             cv_vec vr[2], vd[2];
             if (is_l0) {
-                cv_vec dl0, dl1;
-                cv_load_ring2(sr_h + x, &vr[0], &vr[1]); cv_load_ring2(sd_h + x, &dl0, &dl1);
-                vd[0] = cv_add(vr[0], dl0); vd[1] = cv_add(vr[1], dl1);
+                cv_load_ring2(sr_h + x, &vr[0], &vr[1]); cv_load_ring2(sd_h + x, &vd[0], &vd[1]);
             } else {
                 vr[0] = cv_load(sr + x); vr[1] = cv_load(sr + x + CVVDP_VLEN);
                 vd[0] = cv_load(sd + x); vd[1] = cv_load(sd + x + CVVDP_VLEN);
@@ -692,7 +546,7 @@ CV_INLINE void cvk_produce_ch(const CvkTile* const t, const int sub, const int p
     }
     for (; x + CVVDP_VLEN <= hw; x += CVVDP_VLEN) {
         const cv_vec vr = is_l0 ? cv_load_ring1(sr_h + x) : cv_load(sr + x);
-        const cv_vec vd = is_l0 ? cv_add(vr, cv_load_ring1(sd_h + x)) : cv_load(sd + x);
+        const cv_vec vd = is_l0 ? cv_load_ring1(sd_h + x) : cv_load(sd + x);
         cvk_produce_vec(ch, is_luma, nch, x, sub, rp, rc, rn, dp, dc, dn, vr, vd,
                         lut, l2s, l2b, vfloor, vmaxc, vcscale, inv_lb_ref, inv_lb_dst, S_row, df, ma);
     }
@@ -701,7 +555,7 @@ CV_INLINE void cvk_produce_ch(const CvkTile* const t, const int sub, const int p
     for (; x < hw; x++) {
         const float er = (sub == 0) ? (0.8f * rc[x] + 0.1f * (rp[x] + rn[x])) : (0.5f * (rc[x] + rn[x]));
         const float ed = (sub == 0) ? (0.8f * dc[x] + 0.1f * (dp[x] + dn[x])) : (0.5f * (dc[x] + dn[x]));
-        const float vr = is_l0 ? cvvdp_ring_to_f32(sr_h[x]) : sr[x], vd = is_l0 ? (vr + cvvdp_ring_to_f32(sd_h[x])) : sd[x];
+        const float vr = is_l0 ? cvvdp_ring_to_f32(sr_h[x]) : sr[x], vd = is_l0 ? cvvdp_ring_to_f32(sd_h[x]) : sd[x];
         if (is_luma) {
             const float lbr = fmaxf(0.01f, er), lbd = fmaxf(0.01f, ed);
             inv_lb_ref[x] = 1.0f / lbr; inv_lb_dst[x] = 1.0f / lbd;
@@ -935,7 +789,7 @@ static void cvk_baseband_norm(CvvdpBasebandNormTaskData* const data) {
     for (int ch = data->num_channels; ch < 4; ch++) data->sum_sq[ch] = 0.0;
 }
 
-static void cvk_reduce_border_px_l0(const cvvdp_ring_t* const ref, const cvvdp_ring_t* const del,
+static void cvk_reduce_border_px_l0(const cvvdp_ring_t* const ref, const cvvdp_ring_t* const dis,
                                     const int w, const int h, const int x, const int y,
                                     float* const out_ref, float* const out_dst)
 {
@@ -947,7 +801,7 @@ static void cvk_reduce_border_px_l0(const cvvdp_ring_t* const ref, const cvvdp_r
             const float wx = GAUSS_PYR_KERNEL[dx + 2];
             const int rx = cvvdp_reflect(x * 2 + dx, w);
             const float rv = cvvdp_ring_to_f32(ref[roff + rx]);
-            rs += wx * rv; ds += wx * (rv + cvvdp_ring_to_f32(del[roff + rx]));
+            rs += wx * rv; ds += wx * cvvdp_ring_to_f32(dis[roff + rx]);
         }
         vr += GAUSS_PYR_KERNEL[dy + 2] * rs;
         vd += GAUSS_PYR_KERNEL[dy + 2] * ds;
@@ -955,7 +809,7 @@ static void cvk_reduce_border_px_l0(const cvvdp_ring_t* const ref, const cvvdp_r
     *out_ref = vr; *out_dst = vd;
 }
 
-static void cvk_compute_expand_border_l0(const cvvdp_ring_t* const ref, const cvvdp_ring_t* const del,
+static void cvk_compute_expand_border_l0(const cvvdp_ring_t* const ref, const cvvdp_ring_t* const dis,
                                          float* const border_ref, float* const border_dst, const int w, const int h)
 {
     const int sw = (w + 1) >> 1, sh = (h + 1) >> 1;
@@ -966,7 +820,7 @@ static void cvk_compute_expand_border_l0(const cvvdp_ring_t* const ref, const cv
         const cvvdp_ring_t* rr[5], *dr[5];
         for (int k = 0; k < 5; k++) {
             const size_t ro = (size_t)cvvdp_reflect(tb_y[side] * 2 + k - 2, h) * w;
-            rr[k] = ref + ro; dr[k] = del + ro;
+            rr[k] = ref + ro; dr[k] = dis + ro;
         }
         for (int x = -1; x <= sw; x++) {
             const int sx = x * 2;
@@ -977,21 +831,20 @@ static void cvk_compute_expand_border_l0(const cvvdp_ring_t* const ref, const cv
                     vr += GAUSS_PYR_KERNEL[k] * (w2 * cvvdp_ring_to_f32(r[0]) + w1 * (cvvdp_ring_to_f32(r[-1]) + cvvdp_ring_to_f32(r[1])) + w0 * (cvvdp_ring_to_f32(r[-2]) + cvvdp_ring_to_f32(r[2])));
                     vd += GAUSS_PYR_KERNEL[k] * (w2 * cvvdp_ring_to_f32(d[0]) + w1 * (cvvdp_ring_to_f32(d[-1]) + cvvdp_ring_to_f32(d[1])) + w0 * (cvvdp_ring_to_f32(d[-2]) + cvvdp_ring_to_f32(d[2])));
                 }
-                br[x + 1] = vr; bd[x + 1] = vr + vd;
+                br[x + 1] = vr; bd[x + 1] = vd;
             } else {
-                cvk_reduce_border_px_l0(ref, del, w, h, x, tb_y[side], &br[x + 1], &bd[x + 1]);
+                cvk_reduce_border_px_l0(ref, dis, w, h, x, tb_y[side], &br[x + 1], &bd[x + 1]);
             }
         }
     }
     for (int y = 0; y < sh; y++) {
-        cvk_reduce_border_px_l0(ref, del, w, h, -1, y, &border_ref[2 * (sw + 2) + y * 2], &border_dst[2 * (sw + 2) + y * 2]);
-        cvk_reduce_border_px_l0(ref, del, w, h, sw, y, &border_ref[2 * (sw + 2) + y * 2 + 1], &border_dst[2 * (sw + 2) + y * 2 + 1]);
+        cvk_reduce_border_px_l0(ref, dis, w, h, -1, y, &border_ref[2 * (sw + 2) + y * 2], &border_dst[2 * (sw + 2) + y * 2]);
+        cvk_reduce_border_px_l0(ref, dis, w, h, sw, y, &border_ref[2 * (sw + 2) + y * 2 + 1], &border_dst[2 * (sw + 2) + y * 2 + 1]);
     }
 }
 
 const CvvdpSimdDispatch CVVDP_DISPATCH_NAME = {
     .ingest_rows              = cvk_ingest_rows,
-    .temporal_plane_chunk     = cvk_temporal_plane_chunk,
     .gauss_pyr_reduce_rows    = cvk_gauss_pyr_reduce_rows,
     .compute_expand_border_l0 = cvk_compute_expand_border_l0,
     .level_score_tile         = cvk_level_score_tile,

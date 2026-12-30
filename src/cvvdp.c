@@ -342,7 +342,7 @@ static FcvvdpError cvvdp_temporal_ring_init(TemporalRingBuf* const r, const int 
     FcvvdpError err = cvvdp_temporal_filter_init(&r->filter, fps);
     if (err != CVVDP_OK) return err;
     r->max_frames = r->filter.size;
-    const size_t frame = (size_t)w * h * 3;
+    const size_t frame = (size_t)w * h * 6;
     if (r->max_frames > 1 && (frame > SIZE_MAX / sizeof(cvvdp_ring_t) / r->max_frames ||
         !(r->data = malloc(frame * r->max_frames * sizeof(cvvdp_ring_t))))) {
         cvvdp_temporal_filter_destroy(&r->filter);
@@ -359,12 +359,12 @@ static void cvvdp_temporal_ring_reset(TemporalRingBuf* const r) { r->num_frames 
 static cvvdp_ring_t* cvvdp_temporal_ring_advance(TemporalRingBuf* const r) {
     r->num_frames = imin(r->max_frames, r->num_frames + 1);
     r->current_index = (r->current_index + r->max_frames - 1) % r->max_frames;
-    return r->data + (size_t)r->current_index * (size_t)r->width * r->height * 3;
+    return r->data + (size_t)r->current_index * (size_t)r->width * r->height * 6;
 }
 static const cvvdp_ring_t* cvvdp_temporal_ring_get_frame(const TemporalRingBuf* const r, int age) {
     if (r->num_frames == 0) return NULL;
     if (age >= r->num_frames) age = r->num_frames - 1;
-    return r->data + (size_t)((r->current_index + age) % r->max_frames) * (size_t)r->width * r->height * 3;
+    return r->data + (size_t)((r->current_index + age) % r->max_frames) * (size_t)r->width * r->height * 6;
 }
 
 static float cvvdp_reduce_border_px(const float* const src, const int w, const int h, const int x, const int y) {
@@ -471,10 +471,6 @@ static void cvvdp_ingest_task(void* user_data, int start, int end, int worker_id
     g_cvvdp_dispatch->ingest_rows((const CvvdpIngestTaskData*)user_data, start, end, worker_id);
 }
 
-static void cvvdp_temporal_plane_task(void* user_data, int start, int end, int worker_id) {
-    g_cvvdp_dispatch->temporal_plane_chunk((const CvvdpTemporalPlaneTaskData*)user_data, start, end, worker_id);
-}
-
 typedef struct CvvdpBatchReduceBorderTaskData {
     CvvdpReduceTaskData slots[8];
     float* borders[8];
@@ -509,7 +505,7 @@ static void cvvdp_border_l0_task(void* user_data, int start, int end, int worker
     (void)worker_id;
     FcvvdpCtx* const c = (FcvvdpCtx*)user_data;
     for (int ch = start; ch < end; ch++)
-        g_cvvdp_dispatch->compute_expand_border_l0(c->L0_ref[ch], c->L0_del[ch],
+        g_cvvdp_dispatch->compute_expand_border_l0(c->L0_ref[ch], c->L0_dis[ch],
                                                    c->pyr_border[ch], c->pyr_border[4 + ch], c->width, c->height);
 }
 
@@ -529,10 +525,10 @@ static void cvvdp_level_score_task(void* user_data, int start, int end, int work
 
 #define CVVDP_LARGE_LEVEL_THRESHOLD 65536
 
-static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_reduced) {
+static double cvvdp_process_pyramid(FcvvdpCtx* const c) {
     const int num_levels = c->csf.num_bands;
     CvvdpThreadPool* const pool = c->thread_pool;
-    const int nch = c->ring_ref.num_frames > 1 ? 4 : 3, num_slots = nch * 2;
+    const int nch = c->ring.num_frames > 1 ? 4 : 3, num_slots = nch * 2;
     const int participant_count = pool ? pool->worker_count + 1 : 1;
 
     const float* cur_ref[4] = {0}, *cur_dst[4] = {0};
@@ -552,23 +548,9 @@ static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_re
 
         if (!is_baseband) {
             const int sh = (ch_h + 1) >> 1;
-            if (lev == 0 && l0_already_reduced) {
+            if (lev == 0) {
                 if (is_large) cvvdp_parallel_for(pool, nch, 1, cvvdp_border_l0_task, c);
                 else          cvvdp_border_l0_task(c, 0, nch, 0);
-            } else if (lev == 0) {
-                // Long filters use the scalar path. Level two is not live yet.
-                float* tmp_r = alt_ref[0], *tmp_d = alt_dst[0];
-                for (int ch = 0; ch < nch; ch++) {
-                    for (size_t i = 0; i < lev_size; i++) {
-                        tmp_r[i] = cvvdp_ring_to_f32(c->L0_ref[ch][i]);
-                        tmp_d[i] = tmp_r[i] + cvvdp_ring_to_f32(c->L0_del[ch][i]);
-                    }
-                    CvvdpReduceTaskData rr = { tmp_r, next_ref[ch], cw, ch_h }, rd = { tmp_d, next_dst[ch], cw, ch_h };
-                    g_cvvdp_dispatch->gauss_pyr_reduce_rows(&rr, 0, sh, c->worker_scratch[0]);
-                    g_cvvdp_dispatch->gauss_pyr_reduce_rows(&rd, 0, sh, c->worker_scratch[0]);
-                    cvvdp_compute_expand_border(tmp_r, c->pyr_border[ch], cw, ch_h);
-                    cvvdp_compute_expand_border(tmp_d, c->pyr_border[4 + ch], cw, ch_h);
-                }
             } else {
                 CvvdpBatchReduceBorderTaskData br = { .worker_scratch = c->worker_scratch, .num_slots = num_slots, .rows_per_slot = sh };
                 for (int ch = 0; ch < nch; ch++) {
@@ -610,7 +592,7 @@ static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_re
             };
             for (int ch = 0; ch < nch; ch++) {
                 ls.src_ref[ch] = cur_ref[ch]; ls.src_dst[ch] = cur_dst[ch];
-                ls.src_ref_l0[ch] = c->L0_ref[ch]; ls.src_del_l0[ch] = c->L0_del[ch];
+                ls.src_ref_l0[ch] = c->L0_ref[ch]; ls.src_dis_l0[ch] = c->L0_dis[ch];
                 ls.red_ref[ch] = next_ref[ch]; ls.red_dst[ch] = next_dst[ch];
                 ls.border_ref[ch] = c->pyr_border[ch]; ls.border_dst[ch] = c->pyr_border[4 + ch];
             }
@@ -638,7 +620,7 @@ static double cvvdp_process_pyramid(FcvvdpCtx* const c, const bool l0_already_re
                 for (int ch = 0; ch < nch; ch++) {
                     for (size_t i = 0; i < lev_size; i++) {
                         next_ref[ch][i] = cvvdp_ring_to_f32(c->L0_ref[ch][i]);
-                        next_dst[ch][i] = next_ref[ch][i] + cvvdp_ring_to_f32(c->L0_del[ch][i]);
+                        next_dst[ch][i] = cvvdp_ring_to_f32(c->L0_dis[ch][i]);
                     }
                     cur_ref[ch] = next_ref[ch]; cur_dst[ch] = next_dst[ch];
                 }
@@ -696,27 +678,29 @@ FcvvdpError cvvdp_create(const int width, const int height, const float fps,
 
     FcvvdpError err;
     if ((err = cvvdp_csf_init(&c->csf, width, height, c->display.ppd)) != CVVDP_OK) goto fail;
-    if ((err = cvvdp_temporal_ring_init(&c->ring_ref, width, height, fps)) != CVVDP_OK) goto fail;
-    if ((err = cvvdp_temporal_ring_init(&c->ring_dis, width, height, fps)) != CVVDP_OK) goto fail;
+    if ((err = cvvdp_temporal_ring_init(&c->ring, width, height, fps)) != CVVDP_OK) goto fail;
     err = CVVDP_ERROR_OUT_OF_MEMORY;
 
     const size_t plane_size = (size_t)width * height;
-    const int n_l0 = c->ring_ref.max_frames > 1 ? 4 : 3;
+    const int n_l0 = c->ring.max_frames > 1 ? 4 : 3;
     for (int ch = 0; ch < n_l0; ch++) {
         c->L0_ref[ch] = (cvvdp_ring_t*)malloc(plane_size * sizeof(cvvdp_ring_t));
-        c->L0_del[ch] = (cvvdp_ring_t*)malloc(plane_size * sizeof(cvvdp_ring_t));
-        if (!c->L0_ref[ch] || !c->L0_del[ch]) goto fail;
+        c->L0_dis[ch] = (cvvdp_ring_t*)malloc(plane_size * sizeof(cvvdp_ring_t));
+        if (!c->L0_ref[ch] || !c->L0_dis[ch]) goto fail;
     }
 
     const int w1 = (width + 1) >> 1, h1 = (height + 1) >> 1, w2 = (w1 + 1) >> 1, h2 = (h1 + 1) >> 1;
     const size_t lev1_sz = (size_t)w1 * h1, lev2_sz = (size_t)w2 * h2, bsz = (size_t)(2 * (w1 + 2) + 2 * h1 + 8);
-    // Reserve all frame storage before either temporal ring can advance.
-    const bool long_filter = c->ring_ref.max_frames > CVVDP_MAX_TEMPORAL_TAPS;
+    // Reserve all frame storage before advancing the temporal ring.
+    if (c->ring.max_frames > 1) {
+        c->taps = malloc((size_t)c->ring.max_frames * sizeof(*c->taps));
+        if (!c->taps) goto fail;
+    }
     for (int ch = 0; ch < n_l0; ch++) {
         for (int p = 0; p < 2; p++) {
             const int s = p * 4 + ch;
             c->pyr_scratch_a[s] = (float*)malloc((c->csf.num_bands == 1 ? plane_size : lev1_sz) * sizeof(float));
-            c->pyr_scratch_b[s] = (float*)malloc((long_filter && ch == 0 ? plane_size : lev2_sz) * sizeof(float));
+            c->pyr_scratch_b[s] = (float*)malloc(lev2_sz * sizeof(float));
             c->pyr_border[s] = (float*)malloc(bsz * sizeof(float));
             if (!c->pyr_scratch_a[s] || !c->pyr_scratch_b[s] || !c->pyr_border[s]) goto fail;
         }
@@ -724,7 +708,11 @@ FcvvdpError cvvdp_create(const int width, const int height, const float fps,
 
     const int pcnt = c->thread_pool ? c->thread_pool->worker_count + 1 : 1;
     const size_t tile_stride = cvvdp_tile_stride(imin(width, CVVDP_TILE_W) + 2 * CVVDP_GAUSSIAN_SIZE);
-    const size_t ts = CVVDP_TILE_ROWS * tile_stride, fs = (size_t)6 * (size_t)width + (size_t)30 * (size_t)w1 + 32;
+    const size_t ts = CVVDP_TILE_ROWS * tile_stride;
+    // One full row and five reduced rows per plane, plus a private video halo row.
+    const size_t halo = n_l0 == 4 ? (size_t)6 * width * sizeof(cvvdp_ring_t) / sizeof(float) : 0;
+    const size_t fs = 2 * n_l0 * ((size_t)width + (size_t)5 * w1) + halo;
+    if (fs > SIZE_MAX / sizeof(float)) goto fail;
     c->worker_scratch_floats = ts > fs ? ts : fs;
     for (int t = 0; t < pcnt; t++)
         if (!(c->worker_scratch[t] = (float*)malloc(c->worker_scratch_floats * sizeof(float)))) goto fail;
@@ -739,10 +727,10 @@ fail:
 void cvvdp_destroy(FcvvdpCtx* const c) {
     if (!c) return;
     cvvdp_thread_pool_destroy(c->thread_pool);
-    cvvdp_temporal_ring_destroy(&c->ring_ref);
-    cvvdp_temporal_ring_destroy(&c->ring_dis);
+    free(c->taps);
+    cvvdp_temporal_ring_destroy(&c->ring);
     cvvdp_csf_destroy(&c->csf);
-    for (int ch = 0; ch < 4; ch++) { free(c->L0_ref[ch]); free(c->L0_del[ch]); }
+    for (int ch = 0; ch < 4; ch++) { free(c->L0_ref[ch]); free(c->L0_dis[ch]); }
     for (int s = 0; s < 8; s++) { free(c->pyr_scratch_a[s]); free(c->pyr_scratch_b[s]); free(c->pyr_border[s]); }
     for (int t = 0; t < CVVDP_MAX_THREADS; t++) free(c->worker_scratch[t]);
     free(c);
@@ -751,8 +739,7 @@ void cvvdp_destroy(FcvvdpCtx* const c) {
 FcvvdpError cvvdp_reset(FcvvdpCtx* const c) {
     if (!c) return CVVDP_ERROR_NULL_POINTER;
     c->num_frames = 0; c->score_square_sum = 0.0;
-    cvvdp_temporal_ring_reset(&c->ring_ref);
-    cvvdp_temporal_ring_reset(&c->ring_dis);
+    cvvdp_temporal_ring_reset(&c->ring);
     return CVVDP_OK;
 }
 
@@ -794,102 +781,50 @@ FcvvdpError cvvdp_process_frame(FcvvdpCtx* const c, const FcvvdpImage* const ref
     }
 
     const size_t plane_size = (size_t)c->width * c->height;
-    const bool single_frame = (c->ring_ref.max_frames == 1);
+    const bool single_frame = (c->ring.max_frames == 1);
     const int h1 = (c->height + 1) >> 1, pcnt = c->thread_pool ? c->thread_pool->worker_count + 1 : 1;
-    bool l0_reduced = false;
 
     CvvdpIngestTaskData ingest = {
         .img = { reference, distorted },
-        .dst_ref = { c->L0_ref[0], c->L0_ref[1], c->L0_ref[2] },
-        .dst_del = { c->L0_del[0], c->L0_del[1], c->L0_del[2] },
         .worker_scratch = c->worker_scratch, .display = &c->display,
         .disp_u8_lut = c->disp_u8_lut, .srgb_u8_lut = g_srgb_u8_lut, .srgb_u16_lut = g_srgb_u16_lut,
         .width = c->width, .height = c->height, .stride = { ref_stride, dis_stride },
-        .num_strips = 1, .is_hdr = c->display.is_hdr, .write_to_ring = !single_frame,
+        .num_strips = 1, .is_hdr = c->display.is_hdr,
     };
 
-    if (!single_frame) {
-        cvvdp_ring_t* const rs = cvvdp_temporal_ring_advance(&c->ring_ref);
-        cvvdp_ring_t* const ds = cvvdp_temporal_ring_advance(&c->ring_dis);
-        ingest.ring_y[0] = rs; ingest.ring_rg[0] = rs + plane_size; ingest.ring_yv[0] = rs + 2 * plane_size;
-        ingest.ring_y[1] = ds; ingest.ring_rg[1] = ds + plane_size; ingest.ring_yv[1] = ds + 2 * plane_size;
-        cvvdp_parallel_for(c->thread_pool, c->height, 8, cvvdp_ingest_task, &ingest);
-    } else if (c->csf.num_bands > 1) {
-        for (int ch = 0; ch < 3; ch++) { ingest.red_l1_ref[ch] = c->pyr_scratch_a[ch]; ingest.red_l1_dst[ch] = c->pyr_scratch_a[4 + ch]; }
-        if (c->thread_pool && plane_size >= CVVDP_LARGE_LEVEL_THRESHOLD) {
-            ingest.num_strips = imin(imax(1, h1 / 20), pcnt * 2);
-            cvvdp_parallel_for(c->thread_pool, ingest.num_strips, 1, cvvdp_ingest_task, &ingest);
-        } else {
-            cvvdp_ingest_task(&ingest, 0, 1, 0);
+    if (!single_frame) ingest.current = cvvdp_temporal_ring_advance(&c->ring);
+    if (c->ring.num_frames > 1) {
+        const TemporalRingBuf* const ring = &c->ring;
+        const int fsize = ring->filter.size, unique = ring->num_frames;
+        ingest.taps = c->taps;
+        ingest.num_taps = unique;
+        for (int k = 0; k < unique; k++) {
+            CvvdpTemporalTap* const tap = &c->taps[k];
+            tap->frame = cvvdp_temporal_ring_get_frame(ring, k);
+            for (int ch = 0; ch < 4; ch++)
+                tap->weight[ch] = ring->filter.kernel[ch][k];
         }
-        l0_reduced = true;
-    } else {
-        cvvdp_ingest_task(&ingest, 0, c->height, 0);
+        // Replicate the oldest available frame until the ring fills.
+        for (int k = unique; k < fsize; k++)
+            for (int ch = 0; ch < 4; ch++)
+                c->taps[unique - 1].weight[ch] += ring->filter.kernel[ch][k];
     }
-
-    if (!single_frame) {
-        const TemporalRingBuf* const rref = &c->ring_ref, *const rdis = &c->ring_dis;
-        const int fsize = rref->filter.size, unique = imin(rref->num_frames, fsize);
-        const bool first_frame = (rref->num_frames == 1);
-
-        if (unique <= CVVDP_MAX_TEMPORAL_TAPS) {
-            CvvdpTemporalPlaneTaskData tt = {
-                .num_taps = unique, .compute_trans = !first_frame, .worker_scratch = c->worker_scratch,
-                .plane_size = plane_size, .width = c->width, .height = c->height, .strips_p0 = 1, .strips_p12 = 1,
-            };
-            if (first_frame) {
-                tt.frames_ref[0] = cvvdp_temporal_ring_get_frame(rref, 0);
-                tt.frames_del[0] = cvvdp_temporal_ring_get_frame(rdis, 0);
-                tt.w_y[0] = tt.w_rg[0] = tt.w_yv[0] = 1.0f; tt.w_yt[0] = 0.0f;
-            } else {
-                for (int k = 0; k < unique; k++) {
-                    tt.frames_ref[k] = cvvdp_temporal_ring_get_frame(rref, k);
-                    tt.frames_del[k] = cvvdp_temporal_ring_get_frame(rdis, k);
-                    tt.w_y[k] = rref->filter.kernel[0][k]; tt.w_rg[k] = rref->filter.kernel[1][k];
-                    tt.w_yv[k] = rref->filter.kernel[2][k]; tt.w_yt[k] = rref->filter.kernel[3][k];
-                }
-                for (int k = unique; k < fsize; k++) {
-                    tt.w_y[unique - 1] += rref->filter.kernel[0][k]; tt.w_rg[unique - 1] += rref->filter.kernel[1][k];
-                    tt.w_yv[unique - 1] += rref->filter.kernel[2][k]; tt.w_yt[unique - 1] += rref->filter.kernel[3][k];
-                }
-            }
-            for (int ch = 0; ch < 4; ch++) {
-                tt.out_ref[ch] = c->L0_ref[ch]; tt.out_del[ch] = c->L0_del[ch];
-                tt.red_l1_ref[ch] = (c->csf.num_bands > 1) ? c->pyr_scratch_a[ch] : NULL;
-                tt.red_l1_dst[ch] = (c->csf.num_bands > 1) ? c->pyr_scratch_a[4 + ch] : NULL;
-            }
-            if (c->csf.num_bands > 1) {
-                if (c->thread_pool && plane_size >= CVVDP_LARGE_LEVEL_THRESHOLD) {
-                    int s12 = imax(1, (pcnt * 3 + 3) / 4);
-                    const int s0 = imin(s12 * 2, imax(1, h1 / 24));
-                    s12 = imax(1, imin(s12, (s0 + 1) / 2));
-                    tt.strips_p0 = s0; tt.strips_p12 = s12;
-                    cvvdp_parallel_for(c->thread_pool, s0 + 2 * s12, 1, cvvdp_temporal_plane_task, &tt);
-                } else {
-                    cvvdp_temporal_plane_task(&tt, 0, 3, 0);
-                }
-                l0_reduced = true;
-            } else {
-                cvvdp_temporal_plane_task(&tt, 0, 1, 0);
-            }
-        } else {
-            for (size_t i = 0; i < plane_size; i++) {
-                float sr[4] = {0}, sd[4] = {0};
-                for (int k = 0; k < fsize; k++) {
-                    const cvvdp_ring_t* const fr = cvvdp_temporal_ring_get_frame(rref, k);
-                    const cvvdp_ring_t* const fd = cvvdp_temporal_ring_get_frame(rdis, k);
-                    for (int ch = 0; ch < 4; ch++) {
-                        const size_t po = (ch == 3 ? 0 : (size_t)ch * plane_size) + i;
-                        sr[ch] += cvvdp_ring_to_f32(fr[po]) * rref->filter.kernel[ch][k];
-                        sd[ch] += cvvdp_ring_to_f32(fd[po]) * rref->filter.kernel[ch][k];
-                    }
-                }
-                for (int ch = 0; ch < 4; ch++) { c->L0_ref[ch][i] = cvvdp_f32_to_ring(sr[ch]); c->L0_del[ch][i] = cvvdp_f32_to_ring(sd[ch]); }
-            }
+    for (int ch = 0; ch < (single_frame ? 3 : 4); ch++) {
+        ingest.dst_ref[ch] = c->L0_ref[ch];
+        ingest.dst_dis[ch] = c->L0_dis[ch];
+        if (c->csf.num_bands > 1) {
+            ingest.red_l1_ref[ch] = c->pyr_scratch_a[ch];
+            ingest.red_l1_dst[ch] = c->pyr_scratch_a[4 + ch];
         }
     }
+    if (c->csf.num_bands > 1 && c->thread_pool && plane_size >= CVVDP_LARGE_LEVEL_THRESHOLD) {
+        // Taller video strips amortize the temporal filtering of overlapping rows.
+        const int min_rows = single_frame ? 20 : 26;
+        ingest.num_strips = imin(pcnt * 2, imax(1, h1 / min_rows));
+    }
+    cvvdp_parallel_for(c->thread_pool, ingest.num_strips, 1, cvvdp_ingest_task, &ingest);
 
-    const double current_score = cvvdp_process_pyramid(c, l0_reduced);
+    const double current_score = cvvdp_process_pyramid(c);
     c->num_frames++;
     c->score_square_sum += pow(current_score, CVVDP_BETA_T);
     const double resQ = (c->num_frames == 1) ? (current_score * CVVDP_IMAGE_INT)

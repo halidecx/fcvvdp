@@ -129,4 +129,12 @@ pub fn build(b: *std.Build) void {
     cvvdpenc.root_module.linkLibrary(spng);
     cvvdpenc.lto = if (flto) .full else null;
     b.installArtifact(cvvdpenc);
+
+    const tests = b.addTest(.{
+        .root_module = cvvdpenc.root_module,
+        .use_llvm = true,
+        .use_lld = if (flto) true else null,
+    });
+    tests.lto = cvvdpenc.lto;
+    b.step("test", "Run scoring regression tests").dependOn(&b.addRunArtifact(tests).step);
 }

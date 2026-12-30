@@ -35,11 +35,13 @@
 #define CVVDP_GAUSSIAN_SIZE 8 // gaussian kernel size
 #define CVVDP_NUM_CHANNELS 4 // number of color channels
 #define CVVDP_MAX_THREADS 32 // max thread cnt
-#define CVVDP_MAX_TEMPORAL_TAPS 256 // max temporal filter taps in fast path
 
 /* Use fp16 for temporal ring and L0 storage on aarch64 and x86-64 to halve DRAM
- * traffic. ring_ref stores ref DKL; ring_dis stores delta = (dis - ref) DKL so
- * tiny differences retain full 11-bit fp16 precision regardless of luminance. */
+ * traffic. L0 stores each signal directly. The temporal ring normally stores
+ * (ref, dis - ref) for small differences. When distorted luminance is less
+ * than half the reference, store all three distorted channels directly and
+ * tag the pixel by negating the otherwise nonnegative reference luminance.
+ * Decode each tap before filtering since the tag can change between frames. */
 #if defined(__aarch64__)
 typedef __fp16 cvvdp_ring_t;
 #define CVVDP_RING_FP16 1
@@ -187,16 +189,22 @@ typedef struct CvvdpThreadPool {
     atomic_bool stop;
 } CvvdpThreadPool;
 
+typedef struct CvvdpTemporalTap {
+    const cvvdp_ring_t* frame;
+    float weight[4];
+} CvvdpTemporalTap;
+
 typedef struct FcvvdpCtx {
     int width, height;
     uint64_t num_frames;
     Display display;
-    TemporalRingBuf ring_ref, ring_dis;
+    TemporalRingBuf ring;
+    CvvdpTemporalTap* taps;
     Csf csf;
     double score_square_sum;
     CvvdpThreadPool* thread_pool;
     cvvdp_ring_t* L0_ref[4];
-    cvvdp_ring_t* L0_del[4];
+    cvvdp_ring_t* L0_dis[4];
     float* pyr_scratch_a[8];
     float* pyr_scratch_b[8];
     float* pyr_border[8];
@@ -207,34 +215,18 @@ typedef struct FcvvdpCtx {
 
 typedef struct CvvdpIngestTaskData {
     const FcvvdpImage* img[2];
-    cvvdp_ring_t* dst_ref[3];
-    cvvdp_ring_t* dst_del[3];
-    cvvdp_ring_t* ring_y[2];
-    cvvdp_ring_t* ring_rg[2];
-    cvvdp_ring_t* ring_yv[2];
-    float* red_l1_ref[3];
-    float* red_l1_dst[3];
-    float* const* worker_scratch;
-    const Display* display;
-    const float* disp_u8_lut, *srgb_u8_lut, *srgb_u16_lut;
-    int width, height, stride[2], num_strips;
-    bool is_hdr, write_to_ring;
-} CvvdpIngestTaskData;
-
-typedef struct CvvdpTemporalPlaneTaskData {
-    const cvvdp_ring_t* frames_ref[CVVDP_MAX_TEMPORAL_TAPS];
-    const cvvdp_ring_t* frames_del[CVVDP_MAX_TEMPORAL_TAPS];
-    float w_y[CVVDP_MAX_TEMPORAL_TAPS], w_rg[CVVDP_MAX_TEMPORAL_TAPS];
-    float w_yv[CVVDP_MAX_TEMPORAL_TAPS], w_yt[CVVDP_MAX_TEMPORAL_TAPS];
-    cvvdp_ring_t* out_ref[4];
-    cvvdp_ring_t* out_del[4];
+    cvvdp_ring_t* dst_ref[4];
+    cvvdp_ring_t* dst_dis[4];
     float* red_l1_ref[4];
     float* red_l1_dst[4];
     float* const* worker_scratch;
-    size_t plane_size;
-    int num_taps, width, height, strips_p0, strips_p12;
-    bool compute_trans;
-} CvvdpTemporalPlaneTaskData;
+    const Display* display;
+    const float* disp_u8_lut, *srgb_u8_lut, *srgb_u16_lut;
+    cvvdp_ring_t* current;
+    const CvvdpTemporalTap* taps;
+    int width, height, stride[2], num_strips, num_taps;
+    bool is_hdr;
+} CvvdpIngestTaskData;
 
 typedef struct CvvdpReduceTaskData {
     const float* src;
@@ -262,7 +254,7 @@ static inline int cvvdp_tile_stride(int width_with_halo) {
 
 typedef struct CvvdpLevelScoreTaskData {
     const float* src_ref[4], *src_dst[4], *red_ref[4], *red_dst[4], *border_ref[4], *border_dst[4];
-    const cvvdp_ring_t* src_ref_l0[4], *src_del_l0[4];
+    const cvvdp_ring_t* src_ref_l0[4], *src_dis_l0[4];
     const float* S_fine_LUT;
     float log2_scale, log2_bias, contrast_scale;
     int width, height, num_channels, tile_w, tile_h, tiles_x;
@@ -280,9 +272,8 @@ typedef struct CvvdpBasebandNormTaskData {
 
 typedef struct CvvdpSimdDispatch {
     void (*ingest_rows)(const CvvdpIngestTaskData*, int, int, int worker_id);
-    void (*temporal_plane_chunk)(const CvvdpTemporalPlaneTaskData*, int, int, int worker_id);
     void (*gauss_pyr_reduce_rows)(const CvvdpReduceTaskData*, int, int, float* scratch);
-    void (*compute_expand_border_l0)(const cvvdp_ring_t* ref, const cvvdp_ring_t* del,
+    void (*compute_expand_border_l0)(const cvvdp_ring_t* ref, const cvvdp_ring_t* dis,
                                      float* border_ref, float* border_dst, int w, int h);
     void (*level_score_tile)(const CvvdpLevelScoreTaskData*, int x0, int x1, int y0, int y1, int worker_id);
     void (*baseband_norm)(CvvdpBasebandNormTaskData*);

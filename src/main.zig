@@ -145,38 +145,42 @@ const FastYuvRgbConverter = struct {
         const cpu_cnt = std.Thread.getCpuCount() catch 4;
         const req = @max(@as(usize, 1), @min(if (threads == 0) cpu_cnt else @as(usize, threads), MAX_WORKERS + 1));
         const worker_count: usize = if (width * height >= 16384 and req > 1) req - 1 else 0;
-        self.* = .{ .allocator = allocator, .io = io, .width = width, .height = height, .gamma = undefined, .worker_count = worker_count };
+        self.* = .{ .allocator = allocator, .io = io, .width = width, .height = height, .gamma = undefined, .worker_count = 0 };
 
         const exp_val: f32 = if (height > 650) 2.4 else 2.6;
         for (&self.gamma, 0..) |*v, i| v.* = std.math.pow(f32, @as(f32, @floatFromInt(i)) / 4096.0, exp_val);
 
-        var alloced: usize = 0;
-        errdefer for (0..alloced) |k| allocator.free(self.scratch[k]);
-        for (0..worker_count + 1) |k| {
-            self.scratch[k] = try allocator.alloc(f32, width * 8);
-            alloced += 1;
-        }
-        var spawned: usize = 0;
-        errdefer self.stopWorkers(spawned);
+        // Only the caller's scratch is required. The scorer may already own
+        // all available threads, so unwind a partial pool and convert serially.
+        self.scratch[0] = try allocator.alloc(f32, width * 8);
         for (0..worker_count) |k| {
-            self.workers[k] = try std.Thread.spawn(.{}, workerMain, .{ self, k + 1 });
-            spawned += 1;
+            self.scratch[k + 1] = allocator.alloc(f32, width * 8) catch break;
+            self.workers[k] = std.Thread.spawn(.{}, workerMain, .{ self, k + 1 }) catch {
+                allocator.free(self.scratch[k + 1]);
+                break;
+            };
+            self.worker_count += 1;
         }
+        if (self.worker_count != worker_count) self.stopWorkers();
         return self;
     }
 
-    fn stopWorkers(self: *FastYuvRgbConverter, count: usize) void {
-        if (count == 0) return;
+    fn stopWorkers(self: *FastYuvRgbConverter) void {
+        if (self.worker_count == 0) return;
         self.mutex.lockUncancelable(self.io);
         self.stop.store(true, .release);
         self.work_cond.broadcast(self.io);
         self.mutex.unlock(self.io);
-        for (0..count) |k| self.workers[k].join();
+        for (0..self.worker_count) |k| {
+            self.workers[k].join();
+            self.allocator.free(self.scratch[k + 1]);
+        }
+        self.worker_count = 0;
     }
 
     pub fn deinit(self: *FastYuvRgbConverter) void {
-        self.stopWorkers(self.worker_count);
-        for (0..self.worker_count + 1) |k| self.allocator.free(self.scratch[k]);
+        self.stopWorkers();
+        self.allocator.free(self.scratch[0]);
         self.allocator.destroy(self);
     }
 
@@ -583,6 +587,28 @@ fn makeCvvdpImage(ptr: *const anyopaque, w: usize, h: usize, stride: usize, fmt:
     return .{ .data = ptr, .width = @intCast(w), .height = @intCast(h), .stride = @intCast(stride), .format = fmt, .colorspace = cs };
 }
 
+test "HDR video preserves a near-black checkerboard against a bright reference" {
+    const side = 128;
+    const bright: [side * side * 3]u8 = @splat(200);
+    var dark: [side * side][3]u8 = undefined;
+    for (&dark, 0..) |*rgb, i| {
+        const x = i % side;
+        const y = i / side;
+        @memset(rgb, @intCast(((x / 8) ^ (y / 8)) & 1));
+    }
+    const ref = makeCvvdpImage(&bright, side, side, 0, c.CVVDP_PIXEL_FORMAT_RGB_UINT8, c.CVVDP_COLORSPACE_SRGB);
+    const dis = makeCvvdpImage(&dark, side, side, 0, c.CVVDP_PIXEL_FORMAT_RGB_UINT8, c.CVVDP_COLORSPACE_SRGB);
+    var ctx: ?*c.FcvvdpCtx = null;
+    try std.testing.expect(c.cvvdp_create(side, side, 30, c.CVVDP_DISPLAY_STANDARD_HDR_LINEAR, 1, null, &ctx) == c.CVVDP_OK);
+    defer c.cvvdp_destroy(ctx);
+    // Full-precision scores for the first frame and the temporally pooled pair.
+    for ([_]f64{ 3.98796, -0.01233 }) |expected| {
+        var result: c.FcvvdpResult = undefined;
+        try std.testing.expect(c.cvvdp_process_frame(ctx, &ref, &dis, &result) == c.CVVDP_OK);
+        try std.testing.expectApproxEqAbs(expected, result.jod, 0.005);
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -651,13 +677,13 @@ pub fn main(init: std.process.Init) !void {
         if (verbose and !json_output) print("Loading reference: {s}\nLoading distorted: {s}\n", .{ ref_path, dis_path });
         var ref_img: Image = undefined;
         var dis_img: Image = undefined;
-        if (threads != 1) {
-            const LoadCtx = struct {
-                alloc: std.mem.Allocator, io: std.Io, path: []const u8, res: anyerror!Image = undefined,
-                fn run(ctx: *@This()) void { ctx.res = loadImage(ctx.alloc, ctx.io, ctx.path); }
-            };
-            var dis_ctx: LoadCtx = .{ .alloc = allocator, .io = io, .path = dis_path };
-            const t = try std.Thread.spawn(.{}, LoadCtx.run, .{&dis_ctx});
+        const LoadCtx = struct {
+            alloc: std.mem.Allocator, io: std.Io, path: []const u8, res: anyerror!Image = undefined,
+            fn run(ctx: *@This()) void { ctx.res = loadImage(ctx.alloc, ctx.io, ctx.path); }
+        };
+        var dis_ctx: LoadCtx = .{ .alloc = allocator, .io = io, .path = dis_path };
+        const loader = if (threads != 1) std.Thread.spawn(.{}, LoadCtx.run, .{&dis_ctx}) catch null else null;
+        if (loader) |t| {
             const ref_res = loadImage(allocator, io, ref_path);
             t.join();
             ref_img = ref_res catch |err| {
