@@ -1,6 +1,6 @@
 .{
     .name = .fcvvdp,
-    .version = "0.4.1",
+    .version = "0.5.0",
     .dependencies = .{
         .spng = .{
             .url = "git+https://github.com/gianni-rosato/libspng.git?ref=main#bbd630d686262a56086bf8e9eddb8c4004f51c0c",
