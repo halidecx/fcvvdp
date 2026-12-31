@@ -26,7 +26,7 @@ extern "C" {
 #endif
 
 /* Version */
-static const char* CVVDP_VERSION = "0.4.1";
+static const char* CVVDP_VERSION = "0.5.0";
 
 /* Error codes */
 typedef enum FcvvdpError {
